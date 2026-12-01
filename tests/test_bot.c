@@ -1,0 +1,329 @@
+/* Tests for the bot core and strategies. The last tests wire bots straight
+ * into the real engine (no network) and check what the tournament grades:
+ * the bot's position and cash equal the exchange's. */
+#include <stdlib.h>
+#include <string.h>
+
+#include "bot.h"
+#include "engine.h"
+#include "test.h"
+
+/* ---- a fake exchange that just records what the bot sends ------------- */
+
+typedef struct {
+    Message m[256];
+    int n;
+} Sink;
+
+static int sink_send(const Message *m, void *ctx) {
+    Sink *s = ctx;
+    if (s->n < 256) s->m[s->n++] = *m;
+    return 1;
+}
+
+static BotParams params(void) {
+    BotParams p;
+    memset(&p, 0, sizeof p);
+    p.interval_ms = 100;
+    p.qty = 10;
+    p.max_pos = 100;
+    p.spread = 5;
+    p.skew = 2;
+    p.price = 10000;
+    p.count = 1;
+    p.seed = 42;
+    return p;
+}
+
+static Message fill(uint32_t id, char side, Qty qty, Price price, Qty left) {
+    Message f = {0};
+    f.type = MSG_FILL;
+    f.side = (uint8_t)side;
+    f.id = id;
+    strcpy(f.symbol, "ACME");
+    f.qty = qty;
+    f.price = price;
+    f.qty2 = left;
+    return f;
+}
+
+static Message simple(uint8_t type, uint32_t id) {
+    Message m = {0};
+    m.type = type;
+    m.id = id;
+    strcpy(m.symbol, "ACME");
+    return m;
+}
+
+static Message md(uint8_t type, uint32_t seq) {
+    Message m = {0};
+    m.type = type;
+    m.id = seq;
+    strcpy(m.symbol, "ACME");
+    return m;
+}
+
+/* ---- core --------------------------------------------------------------- */
+
+/* Orders are well formed, ids go up and are never reused. */
+static void test_orders_well_formed(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "ana", "ACME", &p, NULL, sink_send, &s);
+    CHECK_EQ(bot_buy(&b, 10, 10001, 0), 1);
+    CHECK_EQ(bot_sell(&b, 5, 10002, ORDER_IOC), 2);
+    CHECK_EQ(bot_buy(&b, 0, 10001, 0), 0);      /* qty 0: not sent */
+    CHECK_EQ(bot_buy(&b, 1, 0, 0), 0);          /* price 0: not sent */
+    CHECK_EQ(bot_buy(&b, 1, 1, 0x02), 0);       /* bad flag: not sent */
+    CHECK_EQ(s.n, 2);
+    CHECK_EQ(s.m[0].type, MSG_NEW_ORDER);
+    CHECK_EQ(s.m[0].side, 'B');
+    CHECK(strcmp(s.m[0].symbol, "ACME") == 0);
+    CHECK_EQ(s.m[1].side, 'S');
+    CHECK_EQ(s.m[1].flags, ORDER_IOC);
+    bot_on_message(&b, &(Message){.type = MSG_CANCELLED, .id = 2});
+    CHECK_EQ(bot_buy(&b, 1, 1, 0), 3);          /* 2 is free but we never reuse */
+}
+
+/* Position and cash come from FILLs only, including partial fills. */
+static void test_accounting_from_fills(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "dana", "ACME", &p, NULL, sink_send, &s);
+    ClientOrderId id = bot_buy(&b, 180, 10003, 0);
+    bot_on_message(&b, &(Message){.type = MSG_ACK, .id = id});
+    Message f1 = fill(id, 'B', 100, 10001, 80);
+    Message f2 = fill(id, 'B', 50, 10001, 30);
+    Message f3 = fill(id, 'B', 30, 10003, 0);
+    bot_on_message(&b, &f1);
+    CHECK_EQ(b.norders, 1);
+    CHECK_EQ(b.orders[0].open, 80);
+    bot_on_message(&b, &f2);
+    bot_on_message(&b, &f3);
+    CHECK_EQ(b.norders, 0);                 /* fully filled */
+    CHECK_EQ(b.syms[0].position, 180);
+    CHECK(b.syms[0].cash == -1800240);      /* the handout's -18002.40 */
+    b.syms[0].last = 10003;
+    CHECK(bot_pnl(&b, 0) == 300);           /* 3.00 */
+    /* Selling short makes the position negative and cash positive. */
+    ClientOrderId s1 = bot_sell(&b, 200, 10000, 0);
+    Message f4 = fill(s1, 'S', 200, 10000, 0);
+    bot_on_message(&b, &f4);
+    CHECK_EQ(b.syms[0].position, -20);
+    CHECK(b.syms[0].cash == -1800240 + 2000000);
+}
+
+/* REJECT and CANCELLED remove the order; a CANCEL is sent only once. */
+static void test_order_lifecycle(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "ana", "ACME", &p, NULL, sink_send, &s);
+    ClientOrderId a = bot_buy(&b, 1, 100, 0);
+    ClientOrderId c = bot_buy(&b, 1, 100, 0);
+    Message r = simple(MSG_REJECT, a);
+    bot_on_message(&b, &r);
+    CHECK_EQ(b.norders, 1);
+    CHECK_EQ(b.rejects, 1);
+    s.n = 0;
+    CHECK_EQ(bot_cancel(&b, c), 1);
+    CHECK_EQ(bot_cancel(&b, c), 0);         /* already asked */
+    CHECK_EQ(bot_cancel(&b, 999), 0);       /* not ours */
+    CHECK_EQ(s.n, 1);
+    CHECK_EQ(s.m[0].type, MSG_CANCEL);
+    Message x = simple(MSG_CANCELLED, c);
+    bot_on_message(&b, &x);
+    CHECK_EQ(b.norders, 0);
+}
+
+/* S1: gaps in sequence numbers are counted; stale ones ignored. */
+static void test_gap_detection(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "ana", "ACME", &p, NULL, sink_send, &s);
+    Message q = md(MSG_QUOTE, 17);           /* joined late: first seq is 17 */
+    q.price = 9999; q.qty = 300; q.price2 = 10001; q.qty2 = 100;
+    bot_on_market_data(&b, &q);
+    CHECK_EQ(b.md_gaps, 0);
+    CHECK_EQ(b.syms[0].bid, 9999);
+    CHECK_EQ(bot_mid(&b, 0), 10000);
+    Message t = md(MSG_TRADE, 18);
+    t.price = 10001;
+    bot_on_market_data(&b, &t);
+    CHECK_EQ(b.syms[0].last, 10001);
+    Message q2 = md(MSG_QUOTE, 22);          /* 19, 20, 21 lost */
+    bot_on_market_data(&b, &q2);
+    CHECK_EQ(b.md_gaps, 3);
+    Message old = md(MSG_TRADE, 20);         /* late arrival: ignored */
+    old.price = 1;
+    bot_on_market_data(&b, &old);
+    CHECK_EQ(b.md_stale, 1);
+    CHECK_EQ(b.syms[0].last, 10001);
+}
+
+/* ---- strategies ------------------------------------------------------------ */
+
+/* The market maker quotes both sides around the mid. */
+static void test_mm_quotes_both_sides(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    Message q = md(MSG_QUOTE, 1);
+    q.price = 9990; q.qty = 10; q.price2 = 10010; q.qty2 = 10;
+    bot_on_market_data(&b, &q);
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 2);
+    CHECK_EQ(s.m[0].side, 'B'); CHECK_EQ(s.m[0].price, 9995);  /* mid 100.00 - 5 */
+    CHECK_EQ(s.m[1].side, 'S'); CHECK_EQ(s.m[1].price, 10005);
+    s.n = 0;
+    b.strategy->on_timer(&b);               /* same prices: leave them alone */
+    CHECK_EQ(s.n, 0);
+}
+
+/* Holding inventory skews both prices to unload it. */
+static void test_mm_skews_with_inventory(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.syms[0].bid = 9990;
+    b.syms[0].ask = 10010;
+    b.syms[0].position = 50;                /* long 50 = 5 lots: shift 5*2 = 10 */
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.m[0].price, 9985);           /* bid lower: buy less */
+    CHECK_EQ(s.m[1].price, 9995);           /* ask lower: sell sooner */
+}
+
+/* At the position limit, the side that would add to it is not quoted. */
+static void test_mm_respects_limit(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.syms[0].position = 95;                /* +10 would be 105 > 100 */
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 1);
+    CHECK_EQ(s.m[0].side, 'S');
+}
+
+static void test_strategy_table(void) {
+    CHECK(strategy_by_name("mm") != NULL);
+    CHECK(strategy_by_name("random") != NULL);
+    CHECK(strategy_by_name("buy") != NULL);
+    CHECK(strategy_by_name("nope") == NULL);
+}
+
+/* ---- bots wired to the real engine ------------------------------------------ */
+
+#define NBOTS 4
+
+typedef struct {
+    Engine *e;
+    Bot bots[NBOTS];
+    uint32_t conn[NBOTS];
+} World;
+
+static World *g_world;
+
+/* Bot -> engine: deliver as an EV_MESSAGE from the bot's connection. */
+static int to_engine(const Message *m, void *ctx) {
+    uint32_t conn = (uint32_t)(uintptr_t)ctx;
+    Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = EV_MESSAGE;
+    ev.conn = conn;
+    ev.msg = *m;
+    engine_handle(g_world->e, &ev);
+    return 1;
+}
+
+/* Engine -> bot (TCP). */
+static void to_bot(uint32_t conn, const Message *m, void *ctx) {
+    (void)ctx;
+    bot_on_message(&g_world->bots[conn], m); /* the LOGIN ACK (id 0) is simply ignored */
+}
+
+/* Engine -> every bot (UDP); bot 3 "loses" every 7th datagram. */
+static void to_subs(const NetAddr *to, const Message *m, void *ctx) {
+    (void)to;
+    (void)ctx;
+    for (int i = 0; i < NBOTS; i++) {
+        if (i == 3 && m->id % 7 == 0) continue;
+        bot_on_market_data(&g_world->bots[i], m);
+    }
+}
+
+static void test_bots_match_exchange_books(void) {
+    World *w = calloc(1, sizeof *w);
+    g_world = w;
+    w->e = malloc(sizeof *w->e);
+    EngineConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    strcpy(cfg.symbols[0].name, "ACME");
+    cfg.symbols[0].ref = 10000;
+    cfg.nsymbols = 1;
+    cfg.max_pos = 100;
+    EngineIO io = {to_bot, NULL, to_subs, NULL};
+    engine_init(w->e, &cfg, &io, NULL, NULL);
+
+    const char *names[NBOTS] = {"mm1", "mm2", "rnd1", "rnd2"};
+    const char *strat[NBOTS] = {"mm", "mm", "random", "random"};
+    for (uint32_t i = 0; i < NBOTS; i++) {
+        BotParams p = params();
+        p.seed = 1000 + i;
+        p.spread = 3 + i;
+        bot_init(&w->bots[i], names[i], "ACME", &p, strategy_by_name(strat[i]),
+                 to_engine, (void *)(uintptr_t)i);
+        Event c = {.type = EV_CONNECT, .conn = i};
+        engine_handle(w->e, &c);
+        Message login = {0};
+        login.type = MSG_LOGIN;
+        strcpy(login.symbol, names[i]);
+        to_engine(&login, (void *)(uintptr_t)i);
+    }
+    Event sub = {.type = EV_SUBSCRIBE};
+    sub.msg.type = MSG_SUBSCRIBE;
+    engine_handle(w->e, &sub);
+
+    for (int tick = 0; tick < 2000; tick++) {
+        Bot *b = &w->bots[tick % NBOTS];
+        b->strategy->on_timer(b);
+    }
+    for (int i = 0; i < NBOTS; i++) {
+        bot_cancel_all(&w->bots[i]);
+    }
+
+    uint64_t total_fills = 0;
+    for (int i = 0; i < NBOTS; i++) {
+        const Account *a = engine_account(w->e, names[i]);
+        CHECK(a != NULL);
+        CHECK(a->position[0] == w->bots[i].syms[0].position);
+        CHECK(a->cash[0] == w->bots[i].syms[0].cash);
+        CHECK(a->position[0] <= 100 && a->position[0] >= -100);
+        CHECK_EQ(w->bots[i].norders, 0);
+        total_fills += w->bots[i].fills;
+    }
+    CHECK(total_fills > 50);            /* they really traded */
+    CHECK(w->bots[3].md_gaps > 0);      /* the lossy one noticed */
+    CHECK_EQ(w->bots[0].md_gaps, 0);
+    engine_destroy(w->e);
+    free(w->e);
+    free(w);
+}
+
+int main(void) {
+    RUN(test_orders_well_formed);
+    RUN(test_accounting_from_fills);
+    RUN(test_order_lifecycle);
+    RUN(test_gap_detection);
+    RUN(test_mm_quotes_both_sides);
+    RUN(test_mm_skews_with_inventory);
+    RUN(test_mm_respects_limit);
+    RUN(test_strategy_table);
+    RUN(test_bots_match_exchange_books);
+    return TEST_SUMMARY();
+}

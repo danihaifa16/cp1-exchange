@@ -1,20 +1,21 @@
 /*
- * bot_main.c - a trading bot that connects to the exchange.
+ * bot - connects, logs in, subscribes to market data and trades.
  *
- *   main thread    sends orders (and sometimes cancels)
- *   reader thread  prints replies, tracks position/cash and open orders
+ * One thread with poll() (design decision for the report): the bot waits on
+ * the TCP socket, the UDP socket and its timer at the same time, and on each
+ * wake-up reads EVERYTHING that is waiting, so it never falls behind the feed.
+ * With one thread there is nothing to lock.
  *
- * Usage: ./bot [-H host] [-p port] [-s symbol] [-m buy|sell|random]
- *              [-n count] [-P price] [-q qty] [-i interval_ms] [-l linger_s]
- *   -n 0 (default for random) = keep trading until Ctrl-C
- *   -l N  = disconnect N seconds after the last order (default: stay until Ctrl-C)
- * Prices are in cents: -P 10000 means 100.00.
+ * Usage: ./bot --name NAME [--host localhost] [--port 9000] [--md-port 9001]
+ *              [--symbol ACME] [--strategy mm|random|buy|sell]
+ *              [--interval-ms 500] [--qty 10] [--max-pos 100] [--price 100.00]
+ *              [--spread 5] [--skew 2] [--count 1] [--duration S] [--seed N] [--quiet]
  */
 #include <errno.h>
-#include <pthread.h>
+#include <getopt.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdatomic.h>
-#include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -22,225 +23,167 @@
 #include <time.h>
 #include <unistd.h>
 
+#include "bot.h"
+#include "money.h"
 #include "net.h"
-#include "protocol.h"
-
-#define MAX_OPEN 256
 
 static atomic_int g_stop = 0;
 
-/* Settings from the command line. */
-typedef enum { MODE_BUY, MODE_SELL, MODE_RANDOM } Mode;
-
-typedef struct {
-    const char *host;
-    uint16_t port;
-    char symbol[SYMBOL_LEN + 1];
-    Mode mode;
-    long count;     /* orders to send; 0 = unlimited */
-    Price price;
-    Qty qty;
-    long interval_ms;
-    long linger_s;  /* -1 = stay until Ctrl-C */
-} Config;
-
-/* State shared by the two threads (protected by `lock`). */
-typedef struct {
-    pthread_mutex_t lock;
-    int fd;
-    long long position;      /* shares held: + after buys, - after sells */
-    long long cash;          /* cents: - when buying, + when selling */
-    long fills;
-    OrderId open[MAX_OPEN];  /* ids that were ACKed and are not done yet */
-    int nopen;
-    Price bid, ask;          /* last market data (0 = none) */
-} Bot;
-
-/* Ctrl-C: just set the flag. */
 static void on_signal(int sig) {
     (void)sig;
     atomic_store(&g_stop, 1);
 }
 
-/* Sleep `ms` milliseconds in small steps, stopping early on Ctrl-C. */
-static void nap(long ms) {
-    while (ms > 0 && !atomic_load(&g_stop)) {
-        long step = ms < 50 ? ms : 50;
-        struct timespec ts = {0, step * 1000000L};
-        nanosleep(&ts, NULL);
-        ms -= step;
-    }
+/* Milliseconds on a clock that never jumps (for timers). */
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-/* Remove an id from the open list (swap with the last one). Lock held. */
-static void forget_open(Bot *b, OrderId id) {
-    for (int i = 0; i < b->nopen; i++) {
-        if (b->open[i] == id) {
-            b->open[i] = b->open[--b->nopen];
-            return;
-        }
-    }
+/* BotSendFn: the core sends through the TCP socket. */
+static int tcp_send(const Message *m, void *ctx) {
+    return send_msg(*(int *)ctx, m);
 }
 
-/* Print a price in cents as 100.50. */
-static void print_price(Price p) {
-    printf("%u.%02u", p / 100, p % 100);
-}
+typedef struct {
+    const char *host, *name, *symbol, *strategy;
+    uint16_t port, md_port;
+    long duration_s; /* 0 = until Ctrl-C */
+    bool quiet;
+    BotParams p;
+} Options;
 
-/* Reader thread: print each message and update the shared state. */
-static void *reader_thread(void *arg) {
-    Bot *b = arg;
-    Message m;
-    while (recv_msg(b->fd, &m) == 1) {
-        pthread_mutex_lock(&b->lock);
-        switch (m.type) {
-        case MSG_ACK:
-            if (b->nopen < MAX_OPEN) {
-                b->open[b->nopen++] = m.order_id;
-            }
-            printf("ACK      id=%llu\n", (unsigned long long)m.order_id);
-            break;
-        case MSG_FILL: {
-            long long signed_qty = (m.side == SIDE_BUY) ? (long long)m.qty : -(long long)m.qty;
-            b->position += signed_qty;
-            b->cash -= signed_qty * (long long)m.price;
-            b->fills++;
-            if (m.aux == 0) {
-                forget_open(b, m.order_id); /* nothing left open */
-            }
-            printf("FILL     id=%llu %s %u @ ", (unsigned long long)m.order_id,
-                   m.side == SIDE_BUY ? "BOUGHT" : "SOLD", m.qty);
-            print_price(m.price);
-            printf("  (open %u)  position=%lld cash=%.2f\n", m.aux, b->position,
-                   (double)b->cash / 100.0);
-            break;
-        }
-        case MSG_CANCELED:
-            forget_open(b, m.order_id);
-            printf("CANCELED id=%llu qty=%u\n", (unsigned long long)m.order_id, m.qty);
-            break;
-        case MSG_REJECT:
-            printf("REJECT   id=%llu reason=%u\n", (unsigned long long)m.order_id, m.reason);
-            break;
-        case MSG_BOOK:
-            b->bid = m.price;
-            b->ask = m.aux;
-            printf("BOOK     %s bid ", m.symbol);
-            print_price(m.price);
-            printf(" x %u | ask ", m.qty);
-            print_price(m.aux);
-            printf(" x %llu\n", (unsigned long long)m.order_id);
-            break;
-        default:
-            printf("?        type=%u\n", m.type);
-        }
-        fflush(stdout);
-        pthread_mutex_unlock(&b->lock);
-    }
-    if (!atomic_load(&g_stop)) {
-        printf("exchange closed the connection\n");
-        atomic_store(&g_stop, 1); /* tell main to stop too */
-    }
-    return NULL;
-}
-
-/* Send one NEW_ORDER. */
-static int send_order(Bot *b, const Config *cfg, OrderId id, Side side,
-                      Price price, Qty qty, uint8_t flags) {
-    Message m = {0};
-    m.type = MSG_NEW_ORDER;
-    m.side = (uint8_t)side;
-    m.flags = flags;
-    memcpy(m.symbol, cfg->symbol, sizeof m.symbol);
-    m.order_id = id;
-    m.price = price;
-    m.qty = qty;
-    printf("SEND     id=%llu %s %u @ ", (unsigned long long)id,
-           side == SIDE_BUY ? "BUY" : "SELL", qty);
-    print_price(price);
-    printf("%s\n", flags & ORDER_IOC ? " IOC" : "");
-    fflush(stdout);
-    return send_msg(b->fd, &m);
-}
-
-/* Send one CANCEL. */
-static int send_cancel(Bot *b, const Config *cfg, OrderId id) {
-    Message m = {0};
-    m.type = MSG_CANCEL;
-    memcpy(m.symbol, cfg->symbol, sizeof m.symbol);
-    m.order_id = id;
-    printf("SEND     cancel id=%llu\n", (unsigned long long)id);
-    fflush(stdout);
-    return send_msg(b->fd, &m);
-}
-
-/* Random mode: decide the next action from the last market data. */
-static int random_step(Bot *b, const Config *cfg, OrderId id) {
-    pthread_mutex_lock(&b->lock);
-    Price bid = b->bid, ask = b->ask;
-    OrderId oldest = b->nopen > 0 ? b->open[0] : 0;
-    int nopen = b->nopen;
-    pthread_mutex_unlock(&b->lock);
-
-    if (nopen > 5 && rand() % 3 == 0) {
-        return send_cancel(b, cfg, oldest); /* tidy up old orders */
-    }
-    /* Mid price: average of bid and ask if both exist, else our base price. */
-    Price mid = (bid && ask) ? (bid + ask) / 2 : (bid ? bid : (ask ? ask : cfg->price));
-    Side side = rand() % 2 ? SIDE_BUY : SIDE_SELL;
-    int offset = rand() % 101 - 50;            /* -0.50 .. +0.50 around mid */
-    long p = (long)mid + offset;
-    Price price = p < 1 ? 1 : (Price)p;
-    Qty qty = 1 + (Qty)(rand() % (int)cfg->qty);
-    uint8_t flags = (rand() % 5 == 0) ? ORDER_IOC : 0;
-    return send_order(b, cfg, id, side, price, qty, flags);
-}
-
-/* Print usage and exit. */
 static void usage(const char *prog) {
     fprintf(stderr,
-            "usage: %s [-H host] [-p port] [-s symbol] [-m buy|sell|random]\n"
-            "          [-n count] [-P price_cents] [-q qty] [-i interval_ms] [-l linger_s]\n",
-            prog);
-    exit(2);
+            "usage: %s --name NAME [--host H] [--port N] [--md-port N] [--symbol S]\n"
+            "          [--strategy mm|random|buy|sell] [--interval-ms N] [--qty N]\n"
+            "          [--max-pos N] [--price P] [--spread TICKS] [--skew TICKS]\n"
+            "          [--count N] [--duration S] [--seed N] [--quiet]\n", prog);
 }
 
-/* Read the command line into a Config. */
-static Config parse_args(int argc, char **argv) {
-    Config c = {"localhost", 9000, "AAPL", MODE_RANDOM, 0, 10000, 10, 500, -1};
-    bool count_given = false;
-    int opt;
-    while ((opt = getopt(argc, argv, "H:p:s:m:n:P:q:i:l:")) != -1) {
-        switch (opt) {
-        case 'H': c.host = optarg; break;
-        case 'p': c.port = (uint16_t)atoi(optarg); break;
-        case 's': snprintf(c.symbol, sizeof c.symbol, "%s", optarg); break;
-        case 'm':
-            if (strcmp(optarg, "buy") == 0) c.mode = MODE_BUY;
-            else if (strcmp(optarg, "sell") == 0) c.mode = MODE_SELL;
-            else if (strcmp(optarg, "random") == 0) c.mode = MODE_RANDOM;
-            else usage(argv[0]);
-            break;
-        case 'n': c.count = atol(optarg); count_given = true; break;
-        case 'P': c.price = (Price)atol(optarg); break;
-        case 'q': c.qty = (Qty)atol(optarg); break;
-        case 'i': c.interval_ms = atol(optarg); break;
-        case 'l': c.linger_s = atol(optarg); break;
-        default: usage(argv[0]);
+/* Whole number in [min, max]. */
+static bool num(const char *s, long long min, long long max, long long *out) {
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(s, &end, 10);
+    if (errno || end == s || *end || v < min || v > max) {
+        return false;
+    }
+    *out = v;
+    return true;
+}
+
+static int parse_options(int argc, char **argv, Options *o) {
+    memset(o, 0, sizeof *o);
+    o->host = "localhost";
+    o->port = 9000;
+    o->md_port = 9001;
+    o->symbol = "ACME";
+    o->strategy = "mm";
+    o->p.interval_ms = 500;
+    o->p.qty = 10;
+    o->p.max_pos = 100;
+    o->p.price = 10000;
+    o->p.spread = 5;
+    o->p.skew = 2;
+    o->p.count = 1;
+    o->p.seed = (unsigned)time(NULL) ^ (unsigned)getpid();
+    static const struct option longopts[] = {
+        {"name", required_argument, NULL, 'n'},     {"host", required_argument, NULL, 'H'},
+        {"port", required_argument, NULL, 'p'},     {"md-port", required_argument, NULL, 'm'},
+        {"symbol", required_argument, NULL, 's'},   {"strategy", required_argument, NULL, 'S'},
+        {"interval-ms", required_argument, NULL, 'i'}, {"qty", required_argument, NULL, 'q'},
+        {"max-pos", required_argument, NULL, 'M'},  {"price", required_argument, NULL, 'P'},
+        {"spread", required_argument, NULL, 'w'},   {"skew", required_argument, NULL, 'k'},
+        {"count", required_argument, NULL, 'c'},    {"duration", required_argument, NULL, 'd'},
+        {"seed", required_argument, NULL, 'r'},     {"quiet", no_argument, NULL, 'Q'},
+        {"help", no_argument, NULL, 'h'},           {NULL, 0, NULL, 0},
+    };
+    int c;
+    long long v;
+    while ((c = getopt_long(argc, argv, "h", longopts, NULL)) != -1) {
+        switch (c) {
+        case 'n': o->name = optarg; break;
+        case 'H': o->host = optarg; break;
+        case 'p': if (!num(optarg, 1, 65535, &v)) return -1; o->port = (uint16_t)v; break;
+        case 'm': if (!num(optarg, 1, 65535, &v)) return -1; o->md_port = (uint16_t)v; break;
+        case 's': o->symbol = optarg; break;
+        case 'S': o->strategy = optarg; break;
+        case 'i': if (!num(optarg, 1, 3600000, &v)) return -1; o->p.interval_ms = (long)v; break;
+        case 'q': if (!num(optarg, 1, UINT32_MAX, &v)) return -1; o->p.qty = (Qty)v; break;
+        case 'M': if (!num(optarg, 0, INT64_MAX, &v)) return -1; o->p.max_pos = v; break;
+        case 'P': if (parse_price(optarg, &o->p.price) != 0 || o->p.price == 0) return -1; break;
+        case 'w': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.spread = (Price)v; break;
+        case 'k': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.skew = (Price)v; break;
+        case 'c': if (!num(optarg, 1, 1000000, &v)) return -1; o->p.count = (long)v; break;
+        case 'd': if (!num(optarg, 0, 86400, &v)) return -1; o->duration_s = (long)v; break;
+        case 'r': if (!num(optarg, 0, UINT32_MAX, &v)) return -1; o->p.seed = (unsigned)v; break;
+        case 'Q': o->quiet = true; break;
+        case 'h':
+        default: return -1;
         }
     }
-    if (!count_given && c.mode != MODE_RANDOM) {
-        c.count = 1; /* buy/sell: one order unless told otherwise */
+    if (o->name == NULL || o->name[0] == '\0' || strlen(o->name) > NAME_LEN ||
+        strlen(o->symbol) > SYMBOL_LEN || strategy_by_name(o->strategy) == NULL || optind != argc) {
+        return -1;
     }
-    if (c.qty == 0) {
-        c.qty = 1;
+    return 0;
+}
+
+/* Send LOGIN and wait for its answer. Returns 0 if accepted. */
+static int do_login(int fd, const char *name) {
+    Message m = {0};
+    m.type = MSG_LOGIN;
+    snprintf(m.symbol, sizeof m.symbol, "%s", name);
+    if (send_msg(fd, &m) != 1) {
+        return -1;
     }
-    return c;
+    Message r;
+    if (recv_msg(fd, &r) != 1) {
+        fprintf(stderr, "exchange closed the connection during LOGIN\n");
+        return -1;
+    }
+    if (r.type != MSG_ACK) {
+        fprintf(stderr, "LOGIN refused (type %c, reason %u): name taken or invalid?\n", r.type, r.flags);
+        return -1;
+    }
+    return 0;
+}
+
+/* Read every complete TCP message that is waiting. Returns -1 when the
+ * exchange has closed the connection. */
+static int drain_tcp(int fd, Bot *b) {
+    for (;;) {
+        struct pollfd p = {.fd = fd, .events = POLLIN};
+        if (poll(&p, 1, 0) <= 0) {
+            return 0; /* nothing more right now */
+        }
+        Message m;
+        if (recv_msg(fd, &m) != 1) {
+            return -1;
+        }
+        bot_on_message(b, &m);
+    }
+}
+
+/* Read every datagram that is waiting (MSG_DONTWAIT: never block). */
+static void drain_udp(int fd, Bot *b) {
+    Message m;
+    int r;
+    while ((r = udp_recv_msg(fd, &m, NULL, MSG_DONTWAIT)) >= 0) {
+        if (r == 1 && (m.type == MSG_QUOTE || m.type == MSG_TRADE)) {
+            bot_on_market_data(b, &m);
+        }
+    }
 }
 
 int main(int argc, char **argv) {
-    Config cfg = parse_args(argc, argv);
-
+    Options o;
+    if (parse_options(argc, argv, &o) != 0) {
+        usage(argv[0]);
+        return 2;
+    }
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);
     sa.sa_handler = on_signal;
@@ -248,55 +191,81 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
-    srand((unsigned)time(NULL) ^ (unsigned)getpid()); /* different bots, different randomness */
 
-    static Bot bot;
-    pthread_mutex_init(&bot.lock, NULL);
-    bot.fd = tcp_connect(cfg.host, cfg.port);
-    if (bot.fd < 0) {
+    int fd = tcp_connect(o.host, o.port);
+    if (fd < 0) {
         return 1;
     }
-    printf("connected to %s:%u, trading %s\n", cfg.host, (unsigned)cfg.port, cfg.symbol);
+    if (do_login(fd, o.name) != 0) {
+        close(fd);
+        return 1;
+    }
+    int ufd = udp_bind(0);
+    NetAddr md;
+    if (ufd < 0 || udp_resolve(o.host, o.md_port, &md) != 0) {
+        close(fd);
+        if (ufd >= 0) close(ufd);
+        return 1;
+    }
+
+    static Bot bot;
+    bot_init(&bot, o.name, o.symbol, &o.p, strategy_by_name(o.strategy), tcp_send, &fd);
+    bot.verbose = !o.quiet;
+    printf("%s logged in, trading %s with strategy '%s'\n", o.name, o.symbol, o.strategy);
     fflush(stdout);
 
-    pthread_t reader;
-    pthread_create(&reader, NULL, reader_thread, &bot);
-
-    /* Order ids only need to be unique per connection, so 1, 2, 3, ... */
-    OrderId next_id = 1;
-    for (long sent = 0; !atomic_load(&g_stop) && (cfg.count == 0 || sent < cfg.count); sent++) {
-        int r;
-        if (cfg.mode == MODE_RANDOM) {
-            r = random_step(&bot, &cfg, next_id++);
-        } else {
-            Side side = (cfg.mode == MODE_BUY) ? SIDE_BUY : SIDE_SELL;
-            r = send_order(&bot, &cfg, next_id++, side, cfg.price, cfg.qty, 0);
+    int64_t start = mono_ms(), next_tick = start, next_sub = start;
+    bool exchange_gone = false;
+    while (!atomic_load(&g_stop)) {
+        int64_t now = mono_ms();
+        if (o.duration_s > 0 && now - start >= o.duration_s * 1000) {
+            break;
         }
-        if (r != 1) {
-            break; /* connection lost */
+        if (bot.md_msgs == 0 && now >= next_sub) { /* UDP can lose SUBSCRIBE too */
+            Message s = {0};
+            s.type = MSG_SUBSCRIBE;
+            (void)udp_send_msg(ufd, &md, &s);
+            next_sub = now + 1000;
         }
-        if (cfg.count == 0 || sent + 1 < cfg.count) {
-            nap(cfg.interval_ms);
+        if (now >= next_tick) {
+            if (bot.strategy->on_timer != NULL) {
+                bot.strategy->on_timer(&bot);
+            }
+            next_tick = now + o.p.interval_ms;
+        }
+        int wait = (int)(next_tick - mono_ms());
+        struct pollfd pfd[2] = {{.fd = fd, .events = POLLIN}, {.fd = ufd, .events = POLLIN}};
+        if (poll(pfd, 2, wait > 0 ? wait : 0) < 0 && errno != EINTR) {
+            break;
+        }
+        if ((pfd[0].revents & (POLLIN | POLLHUP | POLLERR)) && drain_tcp(fd, &bot) < 0) {
+            exchange_gone = true;
+            break;
+        }
+        if (pfd[1].revents & POLLIN) {
+            drain_udp(ufd, &bot);
+        }
+        if (fflush(stdout) != 0) {
+            break;
         }
     }
 
-    /* Done sending: wait (for fills) for linger_s, or until Ctrl-C. */
-    if (cfg.linger_s >= 0) {
-        nap(cfg.linger_s * 1000);
-    } else {
-        while (!atomic_load(&g_stop)) {
-            nap(200);
+    /* Leave cleanly: cancel what is open and wait for every answer, so no
+     * FILL is still on its way when we print the final position. */
+    if (exchange_gone) {
+        printf("exchange closed the connection\n");
+    } else if (bot.norders > 0) {
+        bot_cancel_all(&bot);
+        int64_t deadline = mono_ms() + 3000;
+        while (bot.norders > 0 && mono_ms() < deadline) {
+            struct pollfd p = {.fd = fd, .events = POLLIN};
+            if (poll(&p, 1, 100) > 0 && drain_tcp(fd, &bot) < 0) {
+                break;
+            }
         }
     }
-
-    /* Wake the reader (its recv returns 0), wait for it, report.
-     * Set g_stop first so the reader knows WE are the ones hanging up. */
-    atomic_store(&g_stop, 1);
-    shutdown(bot.fd, SHUT_RDWR);
-    pthread_join(reader, NULL);
-    close(bot.fd);
-    printf("bye: %ld fill(s), position=%lld, cash=%.2f\n", bot.fills, bot.position,
-           (double)bot.cash / 100.0);
-    pthread_mutex_destroy(&bot.lock);
+    close(fd);
+    close(ufd);
+    bot_report(&bot, stdout);
     return 0;
 }
