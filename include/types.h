@@ -1,78 +1,77 @@
 /*
  * types.h - the basic vocabulary shared by every module.
  *
- * These names (Order, Trade, Price, Side, ORDER_IOC, RejectReason) mirror
- * the names in the project handout. The official header in
- * include/exchange/ may define them slightly differently; every guess is
- * listed in ASSUMPTIONS.md so we can check it when the starter repo arrives.
+ * Names follow the handout (Order, Trade, Price, Side, ORDER_IOC,
+ * RejectReason). The official include/exchange/types.h is the contract;
+ * when it arrives, replace this file with it and adapt (see ASSUMPTIONS.md).
  */
 #ifndef CP1_TYPES_H
 #define CP1_TYPES_H
 
 #include <stdint.h>
 
-/* A price in integer "ticks" (we assume 1 tick = 1 cent, so 10050 = 100.50).
- * Integers, never float/double: money must be exact. */
+/* Price in integer ticks: 1 tick = 1 cent, so $100.01 is 10001.
+ * Never a double: 0.1 + 0.2 != 0.3 in binary floating point. */
 typedef uint32_t Price;
 
-/* A quantity of shares. */
+/* Quantity of shares (unsigned 32-bit on the wire). */
 typedef uint32_t Qty;
 
-/* An order id. Chosen by the client; unique per connection. */
+/* The exchange's own internal id for an order. Bots never see it. */
 typedef uint64_t OrderId;
 
-/* Buy or sell. The numbers are what travels on the wire. */
+/* The id a bot chooses for its order (the wire `id` field). */
+typedef uint32_t ClientOrderId;
+
+/* Buy or sell. The values are the ASCII letters sent on the wire. */
 typedef enum {
-    SIDE_BUY = 0,
-    SIDE_SELL = 1
+    SIDE_BUY = 'B',
+    SIDE_SELL = 'S'
 } Side;
 
-/* Order flags (a bit mask).
- * ORDER_IOC = "Immediate Or Cancel": trade what you can right now,
- * cancel whatever is left instead of resting it in the book. */
+/* NEW_ORDER flag bit: Immediate-Or-Cancel. Fill what you can now,
+ * cancel the rest; never rest in the book. */
 #define ORDER_IOC 0x01u
 
-/* Why the exchange refused a request. 0 means "not rejected". */
+/* Why the exchange refused a request (sent in the REJECT `flags` byte).
+ * Names are from the handout; the NUMBERS are our guess. */
 typedef enum {
-    REJECT_NONE = 0,
-    REJECT_BAD_SIDE = 1,      /* side is not 0 or 1 */
-    REJECT_BAD_QTY = 2,       /* quantity is 0 */
-    REJECT_BAD_PRICE = 3,     /* price is 0 */
-    REJECT_BAD_SYMBOL = 4,    /* empty symbol, or too many symbols */
-    REJECT_DUPLICATE_ID = 5,  /* this connection already has a live order with this id */
-    REJECT_UNKNOWN_ORDER = 6, /* cancel for an order that does not exist (or is not yours) */
-    REJECT_BAD_TYPE = 7,      /* message type the exchange does not accept */
-    REJECT_BAD_FLAGS = 8,     /* unknown flag bits set */
-    REJECT_NO_MEMORY = 9      /* exchange could not store the order (malloc failed) */
+    REJ_NONE = 0,
+    REJ_INVALID = 1,        /* bad field, bad LOGIN, unknown message type */
+    REJ_NOT_LOGGED_IN = 2,  /* order or cancel before LOGIN */
+    REJ_DUPLICATE_ID = 3,   /* client id already used by a live order of this trader */
+    REJ_NOT_FOUND = 4,      /* cancel for an order that is not live */
+    REJ_UNKNOWN_SYMBOL = 5, /* symbol not listed by the exchange */
+    REJ_RISK_LIMIT = 6,     /* order qty or position limit (S3) */
+    REJ_PRICE_BAND = 7      /* price > 10 % from the reference (S3) */
 } RejectReason;
 
-/* A symbol is up to 8 ASCII characters ("AAPL"). We store one extra byte
- * for the '\0' terminator so it can be printed as a normal C string. */
+/* Symbols and trader names: up to 8 ASCII characters. We keep one more
+ * byte for '\0' so they can be used as normal C strings. */
 #define SYMBOL_LEN 8
+#define NAME_LEN 8
 
-/* One order, as stored in the order book. */
+/* One order as stored in a book (one book = one symbol). */
 typedef struct {
-    OrderId id;                   /* client's id for this order */
-    uint32_t owner;               /* which connection sent it */
-    Side side;                    /* buy or sell */
-    Price price;                  /* limit price */
-    Qty qty;                      /* quantity still open (shrinks on fills) */
-    uint8_t flags;                /* ORDER_IOC, ... */
-    char symbol[SYMBOL_LEN + 1];  /* "AAPL\0" */
+    OrderId id;      /* exchange-internal id */
+    uint32_t trader; /* index of the trader's account */
+    Side side;
+    Price price;     /* limit price */
+    Qty qty;         /* quantity still open (shrinks on fills) */
+    uint8_t flags;   /* ORDER_IOC */
 } Order;
 
-/* One trade (a "fill") between a buyer and a seller. */
+/* One trade between a buyer and a seller, reported by the book. */
 typedef struct {
-    char symbol[SYMBOL_LEN + 1];
-    Price price;          /* trade price = price of the order that was resting */
-    Qty qty;              /* how many shares changed hands */
-    OrderId buy_id;       /* buyer's order id ... */
-    uint32_t buy_owner;   /* ... and connection */
-    Qty buy_left;         /* buyer's open quantity after this trade */
+    Price price;        /* always the resting (maker) order's price */
+    Qty qty;
+    OrderId buy_id;     /* internal ids of both orders */
     OrderId sell_id;
-    uint32_t sell_owner;
+    uint32_t buyer;     /* trader indexes */
+    uint32_t seller;
+    Qty buy_left;       /* open quantity of each order after this trade */
     Qty sell_left;
-    Side aggressor;       /* side of the incoming order that caused the trade */
+    Side aggressor;     /* side of the incoming (taker) order */
 } Trade;
 
 #endif /* CP1_TYPES_H */

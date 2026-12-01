@@ -1,139 +1,159 @@
-/* Tests for protocol.c: byte order, exact layout, round trips, edge cases. */
+/* Tests for protocol.c against the handout's section 5 layout. */
 #include <string.h>
 
 #include "protocol.h"
 #include "test.h"
 
-/* put_u32 must write the most significant byte first. */
-static void test_put_u32_is_big_endian(void) {
+/* put_u32 writes the most significant byte first, get_u32 reads it back. */
+static void test_u32_big_endian(void) {
     uint8_t b[4];
     put_u32(b, 0x11223344u);
     CHECK_EQ(b[0], 0x11);
     CHECK_EQ(b[1], 0x22);
     CHECK_EQ(b[2], 0x33);
     CHECK_EQ(b[3], 0x44);
-    CHECK_EQ(get_u32(b), 0x11223344u);
-}
-
-/* Same for 64 bits, including the very top bit (sign problems show up here). */
-static void test_put_u64_is_big_endian(void) {
-    uint8_t b[8];
-    put_u64(b, 0x8102030405060708ull);
-    const uint8_t want[8] = {0x81, 2, 3, 4, 5, 6, 7, 8};
-    CHECK(memcmp(b, want, 8) == 0);
-    CHECK(get_u64(b) == 0x8102030405060708ull);
-}
-
-/* Bytes >= 0x80 must not be sign-extended when reading back. */
-static void test_high_bytes(void) {
-    uint8_t b[8];
-    put_u32(b, 0xFFFFFFFFu);
+    CHECK(get_u32(b) == 0x11223344u);
+    put_u32(b, 0xFFFFFFFFu); /* bytes >= 0x80 must not be sign-extended */
     CHECK(get_u32(b) == 0xFFFFFFFFu);
-    put_u64(b, UINT64_MAX);
-    CHECK(get_u64(b) == UINT64_MAX);
 }
 
-/* Encode a full message and compare every one of the 32 bytes. */
-static void test_exact_layout(void) {
+/* The handout pitfall: 10001 memcpy'd on a little-endian Mac reads as 287768576. */
+static void test_handout_pitfall_value(void) {
+    uint8_t b[4];
+    put_u32(b, 10001);
+    const uint8_t want[4] = {0x00, 0x00, 0x27, 0x11};
+    CHECK(memcmp(b, want, 4) == 0);
+    uint32_t wrong;
+    memcpy(&wrong, b, 4); /* what you get WITHOUT shifts on a Mac */
+    CHECK(wrong == 287768576u);
+}
+
+/* NEW_ORDER BUY 180 ACME @ 100.03 IOC, id 7: every byte checked. */
+static void test_exact_layout_new_order(void) {
     Message m = {0};
     m.type = MSG_NEW_ORDER;
-    m.side = SIDE_SELL;
+    m.side = SIDE_BUY;
     m.flags = ORDER_IOC;
-    m.reason = 0;
-    strcpy(m.symbol, "AAPL");
-    m.order_id = 0x0102030405060708ull;
-    m.price = 10050;     /* 0x00002742 */
-    m.qty = 300;         /* 0x0000012C */
-    m.aux = 0xA1B2C3D4u;
-
+    m.reserved = 0x77; /* must NOT reach the wire */
+    m.id = 7;
+    strcpy(m.symbol, "ACME");
+    m.qty = 180;
+    m.price = 10003;
     uint8_t out[MSG_SIZE];
     msg_encode(&m, out);
-
     const uint8_t want[MSG_SIZE] = {
-        1, 1, 1, 0,                         /* type side flags reason */
-        'A', 'A', 'P', 'L', 0, 0, 0, 0,     /* symbol */
-        1, 2, 3, 4, 5, 6, 7, 8,             /* order_id */
-        0x00, 0x00, 0x27, 0x42,             /* price */
-        0x00, 0x00, 0x01, 0x2C,             /* qty */
-        0xA1, 0xB2, 0xC3, 0xD4,             /* aux */
+        'N', 'B', 0x01, 0x00,           /* type side flags reserved */
+        0, 0, 0, 7,                     /* id */
+        'A', 'C', 'M', 'E', 0, 0, 0, 0, /* symbol */
+        0, 0, 0, 180,                   /* qty */
+        0, 0, 0x27, 0x13,               /* price 10003 */
+        0, 0, 0, 0,                     /* qty2 */
+        0, 0, 0, 0,                     /* price2 */
     };
     CHECK(memcmp(out, want, MSG_SIZE) == 0);
 }
 
-/* decode(encode(m)) must give back m, for every message type. */
-static void test_round_trip(void) {
-    for (uint8_t t = MSG_NEW_ORDER; t <= MSG_BOOK; t++) {
+/* QUOTE uses all four numeric fields. */
+static void test_exact_layout_quote(void) {
+    Message m = {0};
+    m.type = MSG_QUOTE;
+    m.id = 0x01020304;
+    strcpy(m.symbol, "IBEX");
+    m.qty = 300;
+    m.price = 9999;
+    m.qty2 = 100;
+    m.price2 = 10001;
+    uint8_t out[MSG_SIZE];
+    msg_encode(&m, out);
+    CHECK_EQ(out[0], 'Q');
+    CHECK_EQ(out[1], 0);
+    CHECK(get_u32(out + 4) == 0x01020304u);
+    CHECK_EQ(out[4], 1);
+    CHECK(get_u32(out + 16) == 300);
+    CHECK(get_u32(out + 20) == 9999);
+    CHECK(get_u32(out + 24) == 100);
+    CHECK(get_u32(out + 28) == 10001);
+}
+
+/* decode(encode(m)) == m for every message type. */
+static void test_round_trip_all_types(void) {
+    const uint8_t types[] = {'L', 'N', 'C', 'A', 'R', 'F', 'X', 'S', 'T', 'Q'};
+    for (size_t i = 0; i < sizeof types; i++) {
         Message m = {0}, back;
-        m.type = t;
-        m.side = SIDE_BUY;
-        m.reason = REJECT_UNKNOWN_ORDER;
-        strcpy(m.symbol, "MSFT");
-        m.order_id = 42 + t;
-        m.price = 1 + t;
-        m.qty = 1000u * t;
-        m.aux = 7;
+        m.type = types[i];
+        m.side = SIDE_SELL;
+        m.flags = REJ_PRICE_BAND;
+        m.id = 4000000000u;
+        strcpy(m.symbol, "ab12");
+        m.qty = 1u + (uint32_t)i;
+        m.price = 2u + (uint32_t)i;
+        m.qty2 = 3u + (uint32_t)i;
+        m.price2 = 4000000001u;
         uint8_t wire[MSG_SIZE];
         msg_encode(&m, wire);
         CHECK_EQ(msg_decode(wire, &back), 0);
         CHECK_EQ(back.type, m.type);
         CHECK_EQ(back.side, m.side);
-        CHECK_EQ(back.reason, m.reason);
-        CHECK(strcmp(back.symbol, "MSFT") == 0);
-        CHECK(back.order_id == m.order_id);
-        CHECK_EQ(back.price, m.price);
-        CHECK_EQ(back.qty, m.qty);
-        CHECK_EQ(back.aux, m.aux);
+        CHECK_EQ(back.flags, m.flags);
+        CHECK_EQ(back.reserved, 0);
+        CHECK(back.id == m.id);
+        CHECK(strcmp(back.symbol, "ab12") == 0);
+        CHECK(back.qty == m.qty);
+        CHECK(back.price == m.price);
+        CHECK(back.qty2 == m.qty2);
+        CHECK(back.price2 == m.price2);
     }
 }
 
-/* An 8-character symbol fills the field with no '\0' on the wire;
- * decode must still produce a terminated string. */
+/* An 8-character symbol uses all 8 bytes with no terminator on the wire. */
 static void test_full_width_symbol(void) {
     Message m = {0}, back;
-    m.type = MSG_ACK;
+    m.type = MSG_LOGIN;
     strcpy(m.symbol, "ABCDEFGH");
     uint8_t wire[MSG_SIZE];
     msg_encode(&m, wire);
     CHECK(memcmp(wire + OFF_SYMBOL, "ABCDEFGH", 8) == 0);
+    CHECK_EQ(wire[OFF_QTY], 0); /* did not spill into qty */
     msg_decode(wire, &back);
     CHECK(strcmp(back.symbol, "ABCDEFGH") == 0);
-    CHECK_EQ(back.symbol[SYMBOL_LEN], '\0');
 }
 
-/* Garbage after the '\0' in the input struct must not leak onto the wire. */
-static void test_symbol_padding_is_zero(void) {
+/* Junk after the '\0' in the struct must not leak onto the wire. */
+static void test_symbol_zero_padding(void) {
     Message m;
-    memset(&m, 0x5A, sizeof m); /* fill with junk first */
-    m.type = MSG_ACK;
-    strcpy(m.symbol, "AB");     /* 'A' 'B' '\0' then junk */
+    memset(&m, 0x5A, sizeof m);
+    m.type = MSG_LOGIN;
+    strcpy(m.symbol, "AB");
     uint8_t wire[MSG_SIZE];
     msg_encode(&m, wire);
     for (int i = 2; i < SYMBOL_LEN; i++) {
         CHECK_EQ(wire[OFF_SYMBOL + i], 0);
     }
+    CHECK_EQ(wire[OFF_RESERVED], 0);
 }
 
-/* Unknown type bytes are reported as errors. */
+/* Unknown letters are reported, lower-case letters are not types. */
 static void test_unknown_type(void) {
     uint8_t wire[MSG_SIZE] = {0};
     Message m;
-    wire[0] = 0;
+    CHECK_EQ(msg_decode(wire, &m), -1); /* type 0 */
+    wire[0] = 'n';
     CHECK_EQ(msg_decode(wire, &m), -1);
-    wire[0] = 99;
+    wire[0] = 'Z';
     CHECK_EQ(msg_decode(wire, &m), -1);
-    CHECK_EQ(m.type, 99); /* fields are still filled in */
-    CHECK(strcmp(msg_type_name(99), "?") == 0);
-    CHECK(strcmp(msg_type_name(MSG_FILL), "FILL") == 0);
+    CHECK_EQ(m.type, 'Z');
+    CHECK(strcmp(msg_type_name('Z'), "?") == 0);
+    CHECK(strcmp(msg_type_name('X'), "CANCELLED") == 0);
 }
 
 int main(void) {
-    RUN(test_put_u32_is_big_endian);
-    RUN(test_put_u64_is_big_endian);
-    RUN(test_high_bytes);
-    RUN(test_exact_layout);
-    RUN(test_round_trip);
+    RUN(test_u32_big_endian);
+    RUN(test_handout_pitfall_value);
+    RUN(test_exact_layout_new_order);
+    RUN(test_exact_layout_quote);
+    RUN(test_round_trip_all_types);
     RUN(test_full_width_symbol);
-    RUN(test_symbol_padding_is_zero);
+    RUN(test_symbol_zero_padding);
     RUN(test_unknown_type);
     return TEST_SUMMARY();
 }

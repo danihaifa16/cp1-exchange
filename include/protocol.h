@@ -1,20 +1,20 @@
 /*
- * protocol.h - the 32-byte, big-endian wire protocol.
+ * protocol.h - the 32-byte wire protocol (handout section 5).
  *
- * Every message between exchange and bot is exactly MSG_SIZE bytes.
- * We never send a C struct directly: we encode each field byte by byte.
- * Byte layout (see ASSUMPTIONS.md, it is our guess):
+ * Every message, both directions, TCP and UDP, is exactly 32 bytes.
+ * Integers are unsigned 32-bit, big-endian. Unused fields are 0.
  *
- *   offset  size  field
- *        0     1  type      (MsgType)
- *        1     1  side      (Side)
- *        2     1  flags     (ORDER_IOC, ...)
- *        3     1  reason    (RejectReason)
- *        4     8  symbol    (ASCII, '\0'-padded)
- *       12     8  order_id  (big-endian uint64)
- *       20     4  price     (big-endian uint32)
- *       24     4  qty       (big-endian uint32)
- *       28     4  aux       (big-endian uint32, meaning depends on type)
+ *   offset size field
+ *        0    1 type      one ASCII letter (MsgType)
+ *        1    1 side      'B', 'S' or 0
+ *        2    1 flags     NEW_ORDER: ORDER_IOC bits; REJECT: the RejectReason
+ *        3    1 reserved  always 0
+ *        4    4 id        client order id, or market-data sequence number
+ *        8    8 symbol    ASCII, zero-padded; all 8 bytes if 8 chars long
+ *       16    4 qty
+ *       20    4 price     ticks
+ *       24    4 qty2
+ *       28    4 price2    ticks
  */
 #ifndef CP1_PROTOCOL_H
 #define CP1_PROTOCOL_H
@@ -24,57 +24,60 @@
 
 #define MSG_SIZE 32
 
-/* Byte offsets of each field inside the 32 bytes. */
 #define OFF_TYPE     0
 #define OFF_SIDE     1
 #define OFF_FLAGS    2
-#define OFF_REASON   3
-#define OFF_SYMBOL   4
-#define OFF_ORDER_ID 12
+#define OFF_RESERVED 3
+#define OFF_ID       4
+#define OFF_SYMBOL   8
+#define OFF_QTY      16
 #define OFF_PRICE    20
-#define OFF_QTY      24
-#define OFF_AUX      28
+#define OFF_QTY2     24
+#define OFF_PRICE2   28
 
-/* Message types. Client -> exchange: NEW_ORDER, CANCEL.
- * Exchange -> client: everything else. */
+/* Message types: the ASCII letter is the value on the wire. */
 typedef enum {
-    MSG_NEW_ORDER = 1, /* place an order */
-    MSG_CANCEL = 2,    /* cancel one of my resting orders (symbol + order_id) */
-    MSG_ACK = 3,       /* order accepted */
-    MSG_REJECT = 4,    /* request refused; reason field says why */
-    MSG_FILL = 5,      /* one of my orders traded (qty = traded, aux = still open) */
-    MSG_CANCELED = 6,  /* order cancelled (qty = amount cancelled) */
-    MSG_BOOK = 7       /* market data: price=bid, qty=bid size, aux=ask, order_id=ask size */
+    MSG_LOGIN = 'L',     /* bot -> exchange TCP: symbol = trader name */
+    MSG_NEW_ORDER = 'N', /* bot -> exchange TCP */
+    MSG_CANCEL = 'C',    /* bot -> exchange TCP: id */
+    MSG_ACK = 'A',       /* exchange -> bot TCP */
+    MSG_REJECT = 'R',    /* exchange -> bot TCP: flags = reason */
+    MSG_FILL = 'F',      /* exchange -> bot TCP: qty filled now, qty2 still open */
+    MSG_CANCELLED = 'X', /* exchange -> bot TCP: qty cancelled */
+    MSG_SUBSCRIBE = 'S', /* bot -> exchange UDP */
+    MSG_TRADE = 'T',     /* exchange -> subscribers UDP: id = seq, side = aggressor */
+    MSG_QUOTE = 'Q'      /* exchange -> subscribers UDP: qty/price bid, qty2/price2 ask */
 } MsgType;
 
-/* A decoded message: the same fields as the wire, as normal C values. */
+/* A decoded message: the wire fields as normal C values. */
 typedef struct {
     uint8_t type;
     uint8_t side;
     uint8_t flags;
-    uint8_t reason;
+    uint8_t reserved;
+    uint32_t id;
     char symbol[SYMBOL_LEN + 1]; /* always '\0'-terminated after decode */
-    uint64_t order_id;
-    uint32_t price;
     uint32_t qty;
-    uint32_t aux;
+    uint32_t price;
+    uint32_t qty2;
+    uint32_t price2;
 } Message;
 
-/* Big-endian helpers: write/read an integer at p, most significant byte first. */
+/* Big-endian helpers: most significant byte first. */
 void put_u32(uint8_t *p, uint32_t value);
-void put_u64(uint8_t *p, uint64_t value);
 uint32_t get_u32(const uint8_t *p);
-uint64_t get_u64(const uint8_t *p);
 
-/* Turn a Message into exactly MSG_SIZE bytes. */
+/* Message -> exactly MSG_SIZE bytes. The reserved byte is always sent as 0. */
 void msg_encode(const Message *msg, uint8_t out[MSG_SIZE]);
 
-/* Turn MSG_SIZE bytes into a Message.
- * Returns 0 on success, -1 if the type byte is not a known MsgType
- * (all fields are still filled in, so the caller can reply with a REJECT). */
+/* MSG_SIZE bytes -> Message. Returns 0 if the type letter is known,
+ * -1 if not (the fields are still filled in). */
 int msg_decode(const uint8_t in[MSG_SIZE], Message *out);
 
-/* Human-readable name of a message type, for logs ("NEW_ORDER", "?" if unknown). */
+/* True if `type` is one of the MsgType letters. */
+int msg_type_known(uint8_t type);
+
+/* Name for logs: "NEW_ORDER", ..., "?" if unknown. */
 const char *msg_type_name(uint8_t type);
 
 #endif /* CP1_PROTOCOL_H */
