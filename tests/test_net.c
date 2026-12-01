@@ -23,15 +23,15 @@ static void test_msg_round_trip(void) {
     Message m = {0}, back;
     m.type = MSG_NEW_ORDER;
     m.side = SIDE_SELL;
-    strcpy(m.symbol, "TSLA");
-    m.order_id = 77;
+    strcpy(m.symbol, "ACME");
+    m.id = 77;
     m.price = 25000;
     m.qty = 3;
     CHECK_EQ(send_msg(sv[0], &m), 1);
     CHECK_EQ(recv_msg(sv[1], &back), 1);
     CHECK_EQ(back.type, MSG_NEW_ORDER);
-    CHECK(strcmp(back.symbol, "TSLA") == 0);
-    CHECK(back.order_id == 77);
+    CHECK(strcmp(back.symbol, "ACME") == 0);
+    CHECK(back.id == 77);
     CHECK_EQ(back.price, 25000);
     close(sv[0]);
     close(sv[1]);
@@ -137,12 +137,12 @@ static void test_tcp_round_trip(void) {
     CHECK(fd >= 0);
     Message m = {0}, back;
     m.type = MSG_NEW_ORDER;
-    m.order_id = 123456789012ull;
+    m.id = 4000000000u;
     strcpy(m.symbol, "AAPL");
     CHECK_EQ(send_msg(fd, &m), 1);
     CHECK_EQ(recv_msg(fd, &back), 1);
     CHECK_EQ(back.type, MSG_ACK);
-    CHECK(back.order_id == 123456789012ull);
+    CHECK(back.id == 4000000000u);
     CHECK_EQ(recv_msg(fd, &back), 0); /* server closed: clean end */
     pthread_join(t, NULL);
     close(fd);
@@ -157,6 +157,46 @@ static void test_connect_refused(void) {
     CHECK_EQ(tcp_connect("127.0.0.1", port), -1);
 }
 
+/* UDP: a datagram arrives whole; sender address is reported and compares equal. */
+static void test_udp_round_trip(void) {
+    int server = udp_bind(0);
+    CHECK(server >= 0);
+    uint16_t port = tcp_local_port(server); /* getsockname works for UDP too */
+    int client = udp_bind(0);
+    NetAddr to;
+    CHECK_EQ(udp_resolve("localhost", port, &to), 0);
+    Message m = {0}, back;
+    m.type = MSG_SUBSCRIBE;
+    CHECK_EQ(udp_send_msg(client, &to, &m), 1);
+    NetAddr from1, from2;
+    CHECK_EQ(udp_recv_msg(server, &back, &from1, 0), 1);
+    CHECK_EQ(back.type, MSG_SUBSCRIBE);
+    CHECK_EQ(udp_send_msg(client, &to, &m), 1);
+    CHECK_EQ(udp_recv_msg(server, &back, &from2, 0), 1);
+    CHECK(net_addr_equal(&from1, &from2)); /* same client -> same address */
+
+    /* Reply to the sender's address, like the exchange does. */
+    m.type = MSG_QUOTE;
+    m.id = 1;
+    CHECK_EQ(udp_send_msg(server, &from1, &m), 1);
+    CHECK_EQ(udp_recv_msg(client, &back, NULL, 0), 1);
+    CHECK_EQ(back.type, MSG_QUOTE);
+
+    /* Nothing waiting + MSG_DONTWAIT: -1 (EAGAIN), no blocking. */
+    CHECK_EQ(udp_recv_msg(client, &back, NULL, MSG_DONTWAIT), -1);
+
+    /* A datagram of the wrong size is ignored (0). */
+    uint8_t junk[5] = {0};
+    sendto(client, junk, sizeof junk, 0, (struct sockaddr *)&to.addr, to.len);
+    CHECK_EQ(udp_recv_msg(server, &back, NULL, 0), 0);
+
+    NetAddr other;
+    udp_resolve("127.0.0.1", (uint16_t)(port + 1), &other);
+    CHECK(!net_addr_equal(&from1, &other));
+    close(client);
+    close(server);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
     RUN(test_msg_round_trip);
@@ -166,5 +206,6 @@ int main(void) {
     RUN(test_send_to_dead_peer);
     RUN(test_tcp_round_trip);
     RUN(test_connect_refused);
+    RUN(test_udp_round_trip);
     return TEST_SUMMARY();
 }

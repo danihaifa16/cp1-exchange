@@ -175,3 +175,93 @@ uint16_t tcp_local_port(int fd) {
     }
     return ntohs(addr.sin_port);
 }
+
+/* ---- UDP --------------------------------------------------------------- */
+
+/* socket(UDP) + bind to the port on every IPv4 interface. */
+int udp_bind(uint16_t port) {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        perror("socket(udp)");
+        return -1;
+    }
+    int one = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof addr);
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_port = htons(port);
+    if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+        perror("bind(udp)");
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* getaddrinfo for an IPv4 UDP destination (the exchange binds IPv4 only). */
+int udp_resolve(const char *host, uint16_t port, NetAddr *out) {
+    char port_str[8];
+    snprintf(port_str, sizeof port_str, "%u", (unsigned)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof hints);
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    struct addrinfo *list = NULL;
+    int err = getaddrinfo(host, port_str, &hints, &list);
+    if (err != 0 || list == NULL) {
+        fprintf(stderr, "getaddrinfo(%s): %s\n", host, gai_strerror(err));
+        return -1;
+    }
+    memset(out, 0, sizeof *out);
+    memcpy(&out->addr, list->ai_addr, list->ai_addrlen);
+    out->len = (socklen_t)list->ai_addrlen;
+    freeaddrinfo(list);
+    return 0;
+}
+
+/* One message = one datagram. */
+int udp_send_msg(int fd, const NetAddr *to, const Message *msg) {
+    uint8_t wire[MSG_SIZE];
+    msg_encode(msg, wire);
+    ssize_t n = sendto(fd, wire, MSG_SIZE, 0, (const struct sockaddr *)&to->addr, to->len);
+    return n == MSG_SIZE ? 1 : -1;
+}
+
+/* One datagram in. A buffer one byte larger than a message lets us tell
+ * "exactly 32 bytes" from "more than 32 bytes" (the rest would be cut off). */
+int udp_recv_msg(int fd, Message *msg, NetAddr *from, int flags) {
+    uint8_t buf[MSG_SIZE + 1];
+    NetAddr tmp;
+    NetAddr *src = (from != NULL) ? from : &tmp;
+    src->len = sizeof src->addr;
+    ssize_t n = recvfrom(fd, buf, sizeof buf, flags, (struct sockaddr *)&src->addr, &src->len);
+    if (n < 0) {
+        return -1;
+    }
+    if (n != MSG_SIZE) {
+        return 0;
+    }
+    msg_decode(buf, msg);
+    return 1;
+}
+
+/* Compare family, address and port (IPv4 or IPv6). */
+int net_addr_equal(const NetAddr *a, const NetAddr *b) {
+    if (a->addr.ss_family != b->addr.ss_family) {
+        return 0;
+    }
+    if (a->addr.ss_family == AF_INET) {
+        const struct sockaddr_in *x = (const struct sockaddr_in *)&a->addr;
+        const struct sockaddr_in *y = (const struct sockaddr_in *)&b->addr;
+        return x->sin_port == y->sin_port && x->sin_addr.s_addr == y->sin_addr.s_addr;
+    }
+    if (a->addr.ss_family == AF_INET6) {
+        const struct sockaddr_in6 *x = (const struct sockaddr_in6 *)&a->addr;
+        const struct sockaddr_in6 *y = (const struct sockaddr_in6 *)&b->addr;
+        return x->sin6_port == y->sin6_port &&
+               memcmp(&x->sin6_addr, &y->sin6_addr, sizeof x->sin6_addr) == 0;
+    }
+    return 0;
+}
