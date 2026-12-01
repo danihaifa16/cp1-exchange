@@ -98,7 +98,12 @@ We do not know the exact text of C2–C5 / S1–S5. Our reading of your summary:
 - [ ] `trades.csv` columns: `seq,symbol,price,qty,buy_owner,buy_id,sell_owner,sell_id,aggressor`
   with a header row; price written in ticks. File overwritten at start.
 - [ ] Default port 9000; command line `./exchange [port]`.
-- [ ] Bot command line: `./bot HOST PORT SYMBOL MODE [COUNT]`, MODE = buy/sell/random.
+- [ ] Bot command line (getopt): `./bot [-H host] [-p port] [-s symbol] [-m buy|sell|random] [-n count] [-P price_cents] [-q qty] [-i interval_ms] [-l linger_s]`. The handout may fix a different interface.
+- [ ] **Self-trades are allowed**: a client's buy can match its own resting sell. Real exchanges usually prevent this; the handout may require it.
+- [ ] **ACK always comes before the first FILL** of the same order, and an order that trades immediately still gets an ACK.
+- [ ] A new client receives one BOOK message per symbol right after connecting; after that BOOK is only sent when the top of the book changed.
+- [ ] The engine sends with a blocking `send()`. A client that stops reading could stall the engine once its socket buffer fills. Fine for bots that always read; the handout might want non-blocking writes or per-client send queues.
+- [ ] Connection id (`owner`, `buy_owner`/`sell_owner` in trades.csv) is the slot number 0-63; slots are reused after a disconnect.
 - [ ] Max 64 simultaneous connections.
 - [ ] S1–S5 not implemented: we do not know what they are.
 
@@ -108,5 +113,7 @@ We do not know the exact text of C2–C5 / S1–S5. Our reading of your summary:
   has **no sanitizer runtime** on macOS (ASan/TSan fail to link). The presets
   therefore use Apple's `/usr/bin/clang`. The official CMakeLists may expect
   a different setup (e.g. gcc on Linux in CI).
+- [ ] We define `_POSIX_C_SOURCE=200809L` (and `_DARWIN_C_SOURCE` on macOS) because strict `-std=c17` hides POSIX functions on Linux.
+- [ ] Leak checking: ASan's LeakSanitizer does not run on macOS arm64, so `tools/leaks.sh` uses Apple's `leaks` on a non-sanitized build. On Linux, ASan's leak check works directly.
 - [ ] Official CMake may require a different minimum version, target names,
   or a fixed list of sources instead of our glob for tests.

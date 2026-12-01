@@ -29,6 +29,14 @@ elseif(NOT SANITIZE STREQUAL "")
 endif()
 
 add_compile_options(${CP1_WARNINGS} ${CP1_SAN_FLAGS})
+
+# Strict C17 hides POSIX functions (getopt, nanosleep, sigaction, ...) on
+# Linux unless we ask for them. macOS also needs _DARWIN_C_SOURCE so that
+# options like SO_NOSIGPIPE stay visible.
+add_compile_definitions(_POSIX_C_SOURCE=200809L)
+if(APPLE)
+    add_compile_definitions(_DARWIN_C_SOURCE)
+endif()
 add_link_options(${CP1_SAN_FLAGS})
 
 find_package(Threads REQUIRED)
