@@ -7,7 +7,7 @@
  * With one thread there is nothing to lock.
  *
  * Usage: ./bot --name NAME [--host localhost] [--port 9000] [--md-port 9001]
- *              [--symbol ACME] [--strategy mm|random|buy|sell]
+ *              [--symbol ACME] [--strategy random|mm|buy|sell]
  *              [--interval-ms 500] [--qty 10] [--max-pos 100] [--price 100.00]
  *              [--spread 5] [--skew 2] [--count 1] [--duration S] [--seed N] [--quiet]
  */
@@ -80,7 +80,7 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->port = 9000;
     o->md_port = 9001;
     o->symbol = "ACME";
-    o->strategy = "mm";
+    o->strategy = "random"; /* so two bots with no options trade with each other */
     o->p.interval_ms = 500;
     o->p.qty = 10;
     o->p.max_pos = 100;
