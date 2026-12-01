@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 export PATH="$HOME/miniforge3/envs/programming/bin:$PATH"
 
 # Make sanitizer reports fail the run loudly.
-export ASAN_OPTIONS="detect_leaks=1:abort_on_error=1"   # leak check is a no-op on macOS arm64
+export ASAN_OPTIONS="abort_on_error=1:detect_stack_use_after_return=1"   # LeakSanitizer is unsupported on macOS arm64; tools/leaks.sh covers leaks
 export UBSAN_OPTIONS="halt_on_error=1:print_stacktrace=1"
 export TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1"
 
