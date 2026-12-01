@@ -12,18 +12,63 @@
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON"
       }
     },
-    { "name": "asan", "inherits": "base", "cacheVariables": { "SANITIZE": "address" } },
-    { "name": "tsan", "inherits": "base", "cacheVariables": { "SANITIZE": "thread" } },
-    { "name": "plain", "inherits": "base", "cacheVariables": { "SANITIZE": "" } }
+    {
+      "name": "asan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CP1_SANITIZE": "address"
+      }
+    },
+    {
+      "name": "tsan",
+      "inherits": "base",
+      "cacheVariables": {
+        "CP1_SANITIZE": "thread"
+      }
+    },
+    {
+      "name": "plain",
+      "inherits": "base",
+      "cacheVariables": {
+        "CP1_SANITIZE": "none"
+      }
+    }
   ],
   "buildPresets": [
-    { "name": "asan", "configurePreset": "asan" },
-    { "name": "tsan", "configurePreset": "tsan" },
-    { "name": "plain", "configurePreset": "plain" }
+    {
+      "name": "asan",
+      "configurePreset": "asan"
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan"
+    },
+    {
+      "name": "plain",
+      "configurePreset": "plain"
+    }
   ],
   "testPresets": [
-    { "name": "asan", "configurePreset": "asan", "output": { "outputOnFailure": true } },
-    { "name": "tsan", "configurePreset": "tsan", "output": { "outputOnFailure": true } },
-    { "name": "plain", "configurePreset": "plain", "output": { "outputOnFailure": true } }
+    {
+      "name": "asan",
+      "configurePreset": "asan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "tsan",
+      "configurePreset": "tsan",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "plain",
+      "configurePreset": "plain",
+      "output": {
+        "outputOnFailure": true
+      }
+    }
   ]
 }

@@ -1,0 +1,4 @@
+# symbol   reference price (previous close)
+ACME   100.00
+IBEX   50.00
+SAN    4.25
