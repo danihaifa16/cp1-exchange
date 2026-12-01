@@ -42,7 +42,8 @@ typedef enum {
     REJECT_DUPLICATE_ID = 5,  /* this connection already has a live order with this id */
     REJECT_UNKNOWN_ORDER = 6, /* cancel for an order that does not exist (or is not yours) */
     REJECT_BAD_TYPE = 7,      /* message type the exchange does not accept */
-    REJECT_BAD_FLAGS = 8      /* unknown flag bits set */
+    REJECT_BAD_FLAGS = 8,     /* unknown flag bits set */
+    REJECT_NO_MEMORY = 9      /* exchange could not store the order (malloc failed) */
 } RejectReason;
 
 /* A symbol is up to 8 ASCII characters ("AAPL"). We store one extra byte
