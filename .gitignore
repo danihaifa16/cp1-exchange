@@ -1,0 +1,11 @@
+# Build output (CMake generates these; never commit them)
+build*/
+*.o
+*.a
+
+# Runtime output of the exchange
+trades.csv
+
+# Editor / OS
+.vscode/
+.DS_Store
