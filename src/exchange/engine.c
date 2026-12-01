@@ -1,282 +1,533 @@
 /*
- * engine.c - turns client requests into book operations and replies.
- *
- * Everything here runs on the single engine thread.
+ * engine.c - LOGIN, NEW_ORDER, CANCEL, cancel-on-disconnect, market data,
+ * risk checks, audit trail and end-of-day report. Runs on one thread only.
  */
 #include "engine.h"
 
 #include <ctype.h>
+#include <stdlib.h>
 #include <string.h>
 
-/* printf to the log only if there is one. */
-#define LOG(e, ...)                                 \
-    do {                                            \
-        if ((e)->log != NULL) {                     \
-            fprintf((e)->log, __VA_ARGS__);         \
-            fflush((e)->log);                       \
-        }                                           \
+#include "money.h"
+
+/* printf to the log if there is one. */
+#define LOG(e, ...)                         \
+    do {                                    \
+        if ((e)->log != NULL) {             \
+            fprintf((e)->log, __VA_ARGS__); \
+            fflush((e)->log);               \
+        }                                   \
     } while (0)
 
-/* Prices are in cents: print 10050 as "100.50". */
-#define PRICE_FMT "%u.%02u"
-#define PRICE_ARG(p) (unsigned)((p) / 100), (unsigned)((p) % 100)
+/* ======================================================================
+ * Setup and teardown
+ * ====================================================================== */
 
-/* Set up an empty engine. */
-void engine_init(Engine *e, SendFn send, void *send_ctx, FILE *trades, FILE *log) {
-    memset(e, 0, sizeof *e); /* no books, nobody connected, counters 0 */
-    e->send = send;
-    e->send_ctx = send_ctx;
+void engine_init(Engine *e, const EngineConfig *cfg, const EngineIO *io, FILE *trades, FILE *log) {
+    memset(e, 0, sizeof *e);
+    e->cfg = *cfg;
+    e->io = *io;
     e->trades = trades;
     e->log = log;
+    e->nsyms = cfg->nsymbols;
+    for (int i = 0; i < e->nsyms; i++) {
+        e->syms[i].spec = cfg->symbols[i];
+        book_init(&e->syms[i].book);
+        e->syms[i].book.self_trade_prevention = cfg->self_trade_prevention;
+    }
+    for (int i = 0; i < MAX_CLIENTS; i++) {
+        e->conns[i].trader = -1;
+    }
     if (trades != NULL) {
-        fprintf(trades, "seq,symbol,price,qty,buy_owner,buy_id,sell_owner,sell_id,aggressor\n");
+        fprintf(trades, "trade_id,time_ms,symbol,price,qty,buyer,seller,aggressor\n");
         fflush(trades);
     }
 }
 
-/* Free every book. */
 void engine_destroy(Engine *e) {
-    for (int i = 0; i < e->nbooks; i++) {
-        book_destroy(&e->books[i]);
+    for (int i = 0; i < e->nsyms; i++) {
+        book_destroy(&e->syms[i].book);
     }
-    e->nbooks = 0;
-}
-
-/* Send to a client, but only if it is still connected. */
-static void send_to(Engine *e, uint32_t conn, const Message *m) {
-    if (conn < MAX_CLIENTS && e->connected[conn] && e->send != NULL) {
-        e->send(conn, m, e->send_ctx);
+    for (int i = 0; i < e->naccounts; i++) {
+        free(e->accounts[i].live);
+        e->accounts[i].live = NULL;
+        e->accounts[i].nlive = e->accounts[i].cap = 0;
     }
 }
 
-/* Send the delayed ACK for the order being processed, if not sent yet. */
+/* ======================================================================
+ * Small helpers
+ * ====================================================================== */
+
+/* TCP reply to a connection that is still open. */
+static void reply(Engine *e, uint32_t conn, const Message *m) {
+    if (conn < MAX_CLIENTS && e->conns[conn].open && e->io.send != NULL) {
+        e->io.send(conn, m, e->io.ctx);
+    }
+}
+
+/* Send to a trader, if connected. */
+static void to_trader(Engine *e, int trader, const Message *m) {
+    int conn = e->accounts[trader].conn;
+    if (conn >= 0) {
+        reply(e, (uint32_t)conn, m);
+    }
+}
+
+/* Send the pending ACK (at most once). */
 static void flush_ack(Engine *e) {
     if (e->ack_pending) {
         e->ack_pending = false;
-        send_to(e, e->ack_conn, &e->ack_msg);
+        reply(e, e->ack_conn, &e->ack_msg);
     }
 }
 
-/* Build and send a REJECT. */
-static void send_reject(Engine *e, uint32_t conn, const Message *req, RejectReason why) {
+/* REJECT: id, symbol, flags = reason. */
+static void reject(Engine *e, uint32_t conn, const Message *req, RejectReason why) {
     Message r = {0};
     r.type = MSG_REJECT;
-    r.reason = (uint8_t)why;
-    r.side = req->side;
+    r.flags = (uint8_t)why;
+    r.id = (req->type == MSG_LOGIN) ? 0 : req->id;
     memcpy(r.symbol, req->symbol, sizeof r.symbol);
-    r.order_id = req->order_id;
-    send_to(e, conn, &r);
-    LOG(e, "[conn %u] REJECT id=%llu reason=%d\n", conn,
-        (unsigned long long)req->order_id, (int)why);
+    reply(e, conn, &r);
+    LOG(e, "[conn %u] REJECT %s id=%u reason=%d\n", conn, msg_type_name(req->type), r.id, (int)why);
 }
 
-/* A symbol must be 1-8 characters of A-Z, 0-9 or '.'. */
-static bool valid_symbol(const char *s) {
+int engine_symbol_index(const Engine *e, const char *symbol) {
+    for (int i = 0; i < e->nsyms; i++) {
+        if (strcmp(e->syms[i].spec.name, symbol) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+const Account *engine_account(const Engine *e, const char *name) {
+    for (int i = 0; i < e->naccounts; i++) {
+        if (strcmp(e->accounts[i].name, name) == 0) {
+            return &e->accounts[i];
+        }
+    }
+    return NULL;
+}
+
+/* Trader names: 1-8 of A-Z a-z 0-9 _ - . (no comma: they go into CSVs). */
+static bool valid_name(const char *s) {
     if (s[0] == '\0') {
         return false;
     }
     for (int i = 0; s[i] != '\0'; i++) {
         unsigned char c = (unsigned char)s[i];
-        if (!(isupper(c) || isdigit(c) || c == '.')) {
+        if (!(isalnum(c) || c == '_' || c == '-' || c == '.')) {
             return false;
         }
     }
     return true;
 }
 
-/* Linear search over at most MAX_SYMBOLS books. */
-Book *engine_find_book(Engine *e, const char *symbol) {
-    for (int i = 0; i < e->nbooks; i++) {
-        if (strcmp(e->books[i].symbol, symbol) == 0) {
-            return &e->books[i];
+/* ---- the live-order list of an account (a dynamic array) --------------- */
+
+/* Index of the live order with this client id, or -1. */
+static int live_find_client(const Account *a, ClientOrderId id) {
+    for (size_t i = 0; i < a->nlive; i++) {
+        if (a->live[i].client_id == id) {
+            return (int)i;
         }
     }
-    return NULL;
+    return -1;
 }
 
-/* Find the book, or create it if there is room. NULL if full. */
-static Book *find_or_create_book(Engine *e, const char *symbol) {
-    Book *b = engine_find_book(e, symbol);
-    if (b == NULL && e->nbooks < MAX_SYMBOLS) {
-        b = &e->books[e->nbooks++];
-        book_init(b, symbol);
-        /* published[] for this index is already all zeros = "empty book". */
+/* Index of the live order with this internal id, or -1. */
+static int live_find_oid(const Account *a, OrderId oid) {
+    for (size_t i = 0; i < a->nlive; i++) {
+        if (a->live[i].oid == oid) {
+            return (int)i;
+        }
     }
-    return b;
+    return -1;
 }
 
-/* Send one FILL to one side of a trade. */
-static void send_fill(Engine *e, uint32_t owner, OrderId id, Side side,
-                      const Trade *t, Qty left) {
+/* Append; doubles the capacity with realloc when full. Returns 0 or -1. */
+static int live_add(Account *a, LiveOrder lo) {
+    if (a->nlive == a->cap) {
+        size_t cap = a->cap == 0 ? 8 : a->cap * 2;
+        LiveOrder *bigger = realloc(a->live, cap * sizeof *bigger);
+        if (bigger == NULL) {
+            return -1; /* the old array is still valid */
+        }
+        a->live = bigger;
+        a->cap = cap;
+    }
+    a->live[a->nlive++] = lo;
+    return 0;
+}
+
+/* Remove entry i by moving the last entry into its place (order does not matter). */
+static void live_remove(Account *a, int i) {
+    a->live[i] = a->live[--a->nlive];
+}
+
+/* Total open quantity of this trader on one side of one symbol (S3). */
+static int64_t open_qty(const Account *a, int sym, Side side) {
+    int64_t total = 0;
+    for (size_t i = 0; i < a->nlive; i++) {
+        if (a->live[i].sym == sym && a->live[i].side == side) {
+            total += a->live[i].open;
+        }
+    }
+    return total;
+}
+
+/* ======================================================================
+ * Market data (rule 6): one sequence over all symbols, to every subscriber
+ * ====================================================================== */
+
+static void publish(Engine *e, Message *m) {
+    m->id = ++e->md_seq;
+    for (int i = 0; i < e->nsubs; i++) {
+        if (e->io.publish != NULL) {
+            e->io.publish(&e->subs[i], m, e->io.ctx);
+        }
+    }
+}
+
+/* QUOTE: best bid in qty/price, best ask in qty2/price2 (0/0 if empty). */
+static void publish_quote(Engine *e, int sym) {
+    Message q = {0};
+    q.type = MSG_QUOTE;
+    memcpy(q.symbol, e->syms[sym].spec.name, sizeof q.symbol);
+    book_best_bid(&e->syms[sym].book, &q.price, &q.qty);
+    book_best_ask(&e->syms[sym].book, &q.price2, &q.qty2);
+    publish(e, &q);
+}
+
+/* ======================================================================
+ * Matching callback
+ * ====================================================================== */
+
+/* Context for one book_submit call. */
+typedef struct {
+    Engine *e;
+    int sym;
+} TradeCtx;
+
+/* Update one side of a trade: account, live order, FILL message. */
+static void settle(Engine *e, int sym, int trader, OrderId oid, Side side,
+                   const Trade *t, Qty left) {
+    Account *a = &e->accounts[trader];
+    int64_t value = (int64_t)t->qty * (int64_t)t->price; /* 64-bit BEFORE multiplying */
+    if (side == SIDE_BUY) {
+        a->position[sym] += t->qty;
+        a->cash[sym] -= value;
+    } else {
+        a->position[sym] -= t->qty;
+        a->cash[sym] += value;
+    }
+    a->traded[sym] = true;
+
+    int i = live_find_oid(a, oid);
+    ClientOrderId cid = 0;
+    if (i >= 0) {
+        cid = a->live[i].client_id;
+        a->live[i].open = left;
+        if (left == 0) {
+            live_remove(a, i); /* filled: its id may be reused */
+        }
+    }
     Message f = {0};
     f.type = MSG_FILL;
     f.side = (uint8_t)side;
-    memcpy(f.symbol, t->symbol, sizeof f.symbol);
-    f.order_id = id;
-    f.price = t->price;
+    f.id = cid;
+    memcpy(f.symbol, e->syms[sym].spec.name, sizeof f.symbol);
     f.qty = t->qty;
-    f.aux = left; /* how much of this order is still open */
-    send_to(e, owner, &f);
+    f.price = t->price;
+    f.qty2 = left;
+    to_trader(e, trader, &f);
 }
 
-/* TradeCallback given to book_submit: CSV line, log line, two FILLs. */
-static void on_trade(const Trade *t, void *ctx) {
-    Engine *e = ctx;
-    flush_ack(e); /* the aggressor must see ACK before its first FILL */
-    e->trade_seq++;
+/* TradeCallback: ACK first, audit trail, both FILLs, statistics, TRADE. */
+static void on_trade(const Trade *t, void *vctx) {
+    TradeCtx *c = vctx;
+    Engine *e = c->e;
+    SymbolState *s = &e->syms[c->sym];
+    flush_ack(e);
+
+    e->trade_id++;
+    char px[24];
+    format_money(t->price, px, sizeof px);
     if (e->trades != NULL) {
-        fprintf(e->trades, "%llu,%s,%u,%u,%u,%llu,%u,%llu,%s\n",
-                (unsigned long long)e->trade_seq, t->symbol, t->price, t->qty,
-                t->buy_owner, (unsigned long long)t->buy_id,
-                t->sell_owner, (unsigned long long)t->sell_id,
-                t->aggressor == SIDE_BUY ? "BUY" : "SELL");
-        fflush(e->trades); /* so `tail -f trades.csv` shows it right away */
+        fprintf(e->trades, "%llu,%lld,%s,%s,%u,%s,%s,%c\n",
+                (unsigned long long)e->trade_id, (long long)now_ms(), s->spec.name, px, t->qty,
+                e->accounts[t->buyer].name, e->accounts[t->seller].name, (char)t->aggressor);
+        fflush(e->trades); /* flushed as it happens (C5) */
     }
-    LOG(e, "TRADE #%llu %s %u @ " PRICE_FMT " buyer=conn%u/id%llu seller=conn%u/id%llu\n",
-        (unsigned long long)e->trade_seq, t->symbol, t->qty, PRICE_ARG(t->price),
-        t->buy_owner, (unsigned long long)t->buy_id,
-        t->sell_owner, (unsigned long long)t->sell_id);
-    send_fill(e, t->buy_owner, t->buy_id, SIDE_BUY, t, t->buy_left);
-    send_fill(e, t->sell_owner, t->sell_id, SIDE_SELL, t, t->sell_left);
+    LOG(e, "TRADE #%llu %s %u @ %s buyer=%s seller=%s\n", (unsigned long long)e->trade_id,
+        s->spec.name, t->qty, px, e->accounts[t->buyer].name, e->accounts[t->seller].name);
+
+    settle(e, c->sym, (int)t->buyer, t->buy_id, SIDE_BUY, t, t->buy_left);
+    settle(e, c->sym, (int)t->seller, t->sell_id, SIDE_SELL, t, t->sell_left);
+
+    s->last = t->price;
+    if (s->ntrades == 0 || t->price > s->high) s->high = t->price;
+    if (s->ntrades == 0 || t->price < s->low) s->low = t->price;
+    s->volume += t->qty;
+    s->ntrades++;
+
+    Message tm = {0};
+    tm.type = MSG_TRADE;
+    tm.side = (uint8_t)t->aggressor;
+    memcpy(tm.symbol, s->spec.name, sizeof tm.symbol);
+    tm.qty = t->qty;
+    tm.price = t->price;
+    publish(e, &tm);
 }
 
-/* NEW_ORDER: validate, match, reply. */
+/* ======================================================================
+ * Handlers
+ * ====================================================================== */
+
+/* Rule 1. Bad LOGIN -> REJ_INVALID and the connection is closed. */
+static void handle_login(Engine *e, uint32_t conn, const Message *m) {
+    ConnState *cs = &e->conns[conn];
+    const char *why = NULL;
+    int idx = -1;
+    if (cs->trader >= 0) {
+        why = "already logged in on this connection";
+    } else if (!valid_name(m->symbol)) {
+        why = "missing or invalid name";
+    } else {
+        for (int i = 0; i < e->naccounts; i++) {
+            if (strcmp(e->accounts[i].name, m->symbol) == 0) {
+                idx = i;
+            }
+        }
+        if (idx >= 0 && e->accounts[idx].conn >= 0) {
+            why = "name already connected";
+        } else if (idx < 0 && e->naccounts == MAX_TRADERS) {
+            why = "too many accounts";
+        }
+    }
+    if (why != NULL) {
+        reject(e, conn, m, REJ_INVALID);
+        LOG(e, "[conn %u] LOGIN '%s' refused: %s\n", conn, m->symbol, why);
+        cs->closing = true;
+        if (e->io.close_conn != NULL) {
+            e->io.close_conn(conn, e->io.ctx);
+        }
+        return;
+    }
+    if (idx < 0) { /* first time we see this name: new account */
+        idx = e->naccounts++;
+        memset(&e->accounts[idx], 0, sizeof e->accounts[idx]);
+        memcpy(e->accounts[idx].name, m->symbol, sizeof e->accounts[idx].name);
+    }
+    e->accounts[idx].conn = (int)conn;
+    cs->trader = idx;
+    Message ack = {0};
+    ack.type = MSG_ACK;
+    memcpy(ack.symbol, m->symbol, sizeof ack.symbol);
+    reply(e, conn, &ack);
+    LOG(e, "[conn %u] LOGIN %s\n", conn, m->symbol);
+}
+
+/* S3: limits and price band. */
+static RejectReason risk_check(const Engine *e, const Account *a, int sym, const Message *m) {
+    const SymbolState *s = &e->syms[sym];
+    if (e->cfg.max_order_qty > 0 && m->qty > e->cfg.max_order_qty) {
+        return REJ_RISK_LIMIT;
+    }
+    if (e->cfg.max_pos > 0) {
+        int64_t pos = a->position[sym];
+        int64_t q = m->qty;
+        if (m->side == SIDE_BUY && pos + open_qty(a, sym, SIDE_BUY) + q > e->cfg.max_pos) {
+            return REJ_RISK_LIMIT;
+        }
+        if (m->side == SIDE_SELL && -pos + open_qty(a, sym, SIDE_SELL) + q > e->cfg.max_pos) {
+            return REJ_RISK_LIMIT;
+        }
+    }
+    /* Band around the last trade, or before the first trade the reference. */
+    int64_t ref = s->ntrades > 0 ? s->last : s->spec.ref;
+    if (ref > 0) {
+        int64_t diff = (int64_t)m->price - ref;
+        if (diff < 0) {
+            diff = -diff;
+        }
+        if (diff * 100 > ref * 10) { /* more than 10 %, no division */
+            return REJ_PRICE_BAND;
+        }
+    }
+    return REJ_NONE;
+}
+
+/* Rules 2 and 3. */
 static void handle_new_order(Engine *e, uint32_t conn, const Message *m) {
-    if (!valid_symbol(m->symbol)) {
-        send_reject(e, conn, m, REJECT_BAD_SYMBOL);
+    int trader = e->conns[conn].trader;
+    if (trader < 0) {
+        reject(e, conn, m, REJ_NOT_LOGGED_IN);
         return;
     }
-    Book *b = find_or_create_book(e, m->symbol);
-    if (b == NULL) {
-        send_reject(e, conn, m, REJECT_BAD_SYMBOL); /* too many symbols */
-        return;
-    }
+    Account *a = &e->accounts[trader];
 
     Order o;
     memset(&o, 0, sizeof o);
-    o.id = m->order_id;
-    o.owner = conn;
+    o.trader = (uint32_t)trader;
     o.side = (Side)m->side;
     o.price = m->price;
     o.qty = m->qty;
     o.flags = m->flags;
-    memcpy(o.symbol, m->symbol, sizeof o.symbol);
+    if (book_validate(&o) != REJ_NONE) {
+        reject(e, conn, m, REJ_INVALID);
+        return;
+    }
+    int sym = engine_symbol_index(e, m->symbol);
+    if (sym < 0) {
+        reject(e, conn, m, REJ_UNKNOWN_SYMBOL);
+        return;
+    }
+    if (live_find_client(a, m->id) >= 0) {
+        reject(e, conn, m, REJ_DUPLICATE_ID);
+        return;
+    }
+    RejectReason risk = risk_check(e, a, sym, m);
+    if (risk != REJ_NONE) {
+        reject(e, conn, m, risk);
+        return;
+    }
 
-    LOG(e, "[conn %u] NEW %s %s id=%llu %u @ " PRICE_FMT "%s\n", conn,
-        m->side == SIDE_BUY ? "BUY" : m->side == SIDE_SELL ? "SELL" : "?",
-        m->symbol, (unsigned long long)m->order_id, m->qty, PRICE_ARG(m->price),
-        (m->flags & ORDER_IOC) ? " IOC" : "");
+    o.id = ++e->next_oid;
+    LiveOrder lo = {m->id, o.id, sym, o.side, o.qty};
+    if (live_add(a, lo) != 0) {
+        reject(e, conn, m, REJ_INVALID); /* out of memory */
+        return;
+    }
+    LOG(e, "[conn %u] %s %s %s id=%u %u @ %u.%02u%s\n", conn, a->name,
+        o.side == SIDE_BUY ? "BUY" : "SELL", m->symbol, m->id, m->qty,
+        m->price / 100, m->price % 100, (o.flags & ORDER_IOC) ? " IOC" : "");
 
-    /* Prepare the ACK; it is sent by the first trade or right after submit. */
+    /* ACK echoes side, id, symbol, qty, price. Sent before the first FILL. */
     Message ack = {0};
     ack.type = MSG_ACK;
     ack.side = m->side;
+    ack.id = m->id;
     memcpy(ack.symbol, m->symbol, sizeof ack.symbol);
-    ack.order_id = m->order_id;
-    ack.price = m->price;
     ack.qty = m->qty;
+    ack.price = m->price;
     e->ack_msg = ack;
     e->ack_conn = conn;
     e->ack_pending = true;
 
+    TradeCtx tc = {e, sym};
     SubmitResult res;
-    RejectReason why = book_submit(b, &o, on_trade, e, &res);
-    if (why != REJECT_NONE) {
-        e->ack_pending = false; /* rejected before any trade: no ACK */
-        send_reject(e, conn, m, why);
+    RejectReason why = book_submit(&e->syms[sym].book, &o, on_trade, &tc, &res);
+    if (why != REJ_NONE) { /* only out-of-memory can get here */
+        e->ack_pending = false;
+        live_remove(a, live_find_oid(a, o.id));
+        reject(e, conn, m, why);
         return;
     }
-    flush_ack(e); /* no trade happened: send the ACK now */
+    flush_ack(e); /* no trade happened: ACK now */
 
-    /* IOC leftover is cancelled, and the client is told how much. */
-    if ((o.flags & ORDER_IOC) && res.remaining > 0) {
-        Message c = ack;
-        c.type = MSG_CANCELED;
-        c.qty = res.remaining;
-        send_to(e, conn, &c);
-        LOG(e, "[conn %u] IOC id=%llu cancelled %u unfilled\n", conn,
-            (unsigned long long)o.id, res.remaining);
+    /* IOC (or self-trade-prevented) remainder: CANCELLED, also if nothing filled. */
+    if (!res.rested && res.remaining > 0) {
+        int i = live_find_oid(a, o.id);
+        if (i >= 0) {
+            live_remove(a, i);
+        }
+        Message x = {0};
+        x.type = MSG_CANCELLED;
+        x.id = m->id;
+        memcpy(x.symbol, m->symbol, sizeof x.symbol);
+        x.qty = res.remaining;
+        reply(e, conn, &x);
+        LOG(e, "[conn %u] id=%u remainder %u cancelled%s\n", conn, m->id, res.remaining,
+            res.self_trade ? " (self-trade prevention)" : "");
     }
+    publish_quote(e, sym); /* even if the top of the book did not change */
 }
 
-/* CANCEL: remove one resting order of this client. */
+/* Rule 4: by id alone; the symbol field is not checked. */
 static void handle_cancel(Engine *e, uint32_t conn, const Message *m) {
-    Book *b = engine_find_book(e, m->symbol);
-    Qty left = 0;
-    if (b == NULL || !book_cancel(b, conn, m->order_id, &left)) {
-        send_reject(e, conn, m, REJECT_UNKNOWN_ORDER);
+    int trader = e->conns[conn].trader;
+    if (trader < 0) {
+        reject(e, conn, m, REJ_NOT_LOGGED_IN);
         return;
     }
-    Message c = {0};
-    c.type = MSG_CANCELED;
-    c.side = m->side;
-    memcpy(c.symbol, m->symbol, sizeof c.symbol);
-    c.order_id = m->order_id;
-    c.qty = left;
-    send_to(e, conn, &c);
-    LOG(e, "[conn %u] CANCEL %s id=%llu (%u open)\n", conn, m->symbol,
-        (unsigned long long)m->order_id, left);
-}
-
-/* Current best bid/ask of book i. */
-static Snapshot snapshot_of(const Book *b) {
-    Snapshot s;
-    book_best_bid(b, &s.bid, &s.bid_qty);
-    book_best_ask(b, &s.ask, &s.ask_qty);
-    return s;
-}
-
-/* BOOK message for a snapshot (field reuse documented in protocol.h). */
-static Message book_msg(const Book *b, const Snapshot *s) {
-    Message m = {0};
-    m.type = MSG_BOOK;
-    memcpy(m.symbol, b->symbol, sizeof m.symbol);
-    m.price = s->bid;
-    m.qty = s->bid_qty;
-    m.aux = s->ask;
-    m.order_id = s->ask_qty;
-    return m;
-}
-
-/* TICK: for each book whose top changed since last time, tell everyone. */
-static void handle_tick(Engine *e) {
-    for (int i = 0; i < e->nbooks; i++) {
-        Snapshot now = snapshot_of(&e->books[i]);
-        if (memcmp(&now, &e->published[i], sizeof now) == 0) {
-            continue; /* nothing new for this symbol */
-        }
-        e->published[i] = now;
-        Message m = book_msg(&e->books[i], &now);
-        for (uint32_t c = 0; c < MAX_CLIENTS; c++) {
-            send_to(e, c, &m); /* send_to skips clients not connected */
-        }
+    Account *a = &e->accounts[trader];
+    int i = live_find_client(a, m->id);
+    Qty open = 0;
+    if (i < 0 || !book_cancel(&e->syms[a->live[i].sym].book, a->live[i].oid, &open)) {
+        reject(e, conn, m, REJ_NOT_FOUND);
+        return;
     }
+    int sym = a->live[i].sym;
+    live_remove(a, i);
+    Message x = {0};
+    x.type = MSG_CANCELLED;
+    x.id = m->id;
+    memcpy(x.symbol, e->syms[sym].spec.name, sizeof x.symbol);
+    x.qty = open;
+    reply(e, conn, &x);
+    LOG(e, "[conn %u] %s cancelled id=%u (%u open)\n", conn, a->name, m->id, open);
+    publish_quote(e, sym);
 }
 
-/* CONNECT: remember the client and give it the current market picture. */
+/* A new connection: not logged in yet. */
 static void handle_connect(Engine *e, uint32_t conn) {
-    e->connected[conn] = true;
+    e->conns[conn].open = true;
+    e->conns[conn].trader = -1;
+    e->conns[conn].closing = false;
     LOG(e, "[conn %u] connected\n", conn);
-    for (int i = 0; i < e->nbooks; i++) {
-        Message m = book_msg(&e->books[i], &e->published[i]);
-        send_to(e, conn, &m);
-    }
 }
 
-/* DISCONNECT: cancel-on-disconnect in every book, then forget the client. */
+/* Rule 5: cancel everything, tell nobody but the market-data feed. */
 static void handle_disconnect(Engine *e, uint32_t conn) {
-    int cancelled = 0;
-    for (int i = 0; i < e->nbooks; i++) {
-        cancelled += book_cancel_owner(&e->books[i], conn);
+    ConnState *cs = &e->conns[conn];
+    if (cs->trader >= 0) {
+        Account *a = &e->accounts[cs->trader];
+        bool lost[MAX_SYMBOLS] = {false};
+        size_t n = a->nlive;
+        for (size_t i = 0; i < a->nlive; i++) {
+            book_cancel(&e->syms[a->live[i].sym].book, a->live[i].oid, NULL);
+            lost[a->live[i].sym] = true;
+        }
+        a->nlive = 0;
+        a->conn = -1;
+        LOG(e, "[conn %u] %s disconnected, cancelled %zu resting order(s)\n", conn, a->name, n);
+        for (int s = 0; s < e->nsyms; s++) {
+            if (lost[s]) {
+                publish_quote(e, s);
+            }
+        }
+    } else {
+        LOG(e, "[conn %u] disconnected\n", conn);
     }
-    e->connected[conn] = false;
-    LOG(e, "[conn %u] disconnected, cancelled %d resting order(s)\n", conn, cancelled);
+    cs->open = false;
+    cs->trader = -1;
+    cs->closing = false;
 }
 
-/* Dispatch one event. */
+/* New subscriber: remember the address, then a snapshot to EVERYONE. */
+static void handle_subscribe(Engine *e, const NetAddr *from) {
+    for (int i = 0; i < e->nsubs; i++) {
+        if (net_addr_equal(&e->subs[i], from)) {
+            return; /* already subscribed: ignored */
+        }
+    }
+    if (e->nsubs == MAX_SUBSCRIBERS) {
+        LOG(e, "subscriber list full, SUBSCRIBE ignored\n");
+        return;
+    }
+    e->subs[e->nsubs++] = *from;
+    LOG(e, "new market-data subscriber (%d total)\n", e->nsubs);
+    for (int s = 0; s < e->nsyms; s++) {
+        publish_quote(e, s);
+    }
+}
+
 void engine_handle(Engine *e, const Event *ev) {
-    if (ev->type != EV_TICK && ev->conn >= MAX_CLIENTS) {
-        return; /* cannot happen with a correct caller; be safe anyway */
+    if (ev->type != EV_SUBSCRIBE && ev->conn >= MAX_CLIENTS) {
+        return;
     }
     switch (ev->type) {
     case EV_CONNECT:
@@ -285,17 +536,66 @@ void engine_handle(Engine *e, const Event *ev) {
     case EV_DISCONNECT:
         handle_disconnect(e, ev->conn);
         break;
-    case EV_TICK:
-        handle_tick(e);
-        break;
-    case EV_MESSAGE:
-        if (!ev->bad_type && ev->msg.type == MSG_NEW_ORDER) {
-            handle_new_order(e, ev->conn, &ev->msg);
-        } else if (!ev->bad_type && ev->msg.type == MSG_CANCEL) {
-            handle_cancel(e, ev->conn, &ev->msg);
-        } else {
-            send_reject(e, ev->conn, &ev->msg, REJECT_BAD_TYPE); /* e.g. client sent a FILL */
+    case EV_SUBSCRIBE:
+        if (ev->msg.type == MSG_SUBSCRIBE) {
+            handle_subscribe(e, &ev->from);
         }
         break;
+    case EV_MESSAGE:
+        if (!e->conns[ev->conn].open || e->conns[ev->conn].closing) {
+            break; /* connection is being closed: ignore what is left */
+        }
+        if (ev->bad_type) {
+            reject(e, ev->conn, &ev->msg, REJ_INVALID);
+        } else if (ev->msg.type == MSG_LOGIN) {
+            handle_login(e, ev->conn, &ev->msg);
+        } else if (ev->msg.type == MSG_NEW_ORDER) {
+            handle_new_order(e, ev->conn, &ev->msg);
+        } else if (ev->msg.type == MSG_CANCEL) {
+            handle_cancel(e, ev->conn, &ev->msg);
+        } else {
+            reject(e, ev->conn, &ev->msg, REJ_INVALID); /* e.g. a bot sending FILL */
+        }
+        break;
+    }
+}
+
+/* ======================================================================
+ * S4: end-of-day report
+ * ====================================================================== */
+
+void engine_print_summary(const Engine *e, FILE *out) {
+    fprintf(out, "%-8s %10s %8s %10s %10s %10s\n", "symbol", "volume", "trades", "last", "high", "low");
+    for (int s = 0; s < e->nsyms; s++) {
+        const SymbolState *x = &e->syms[s];
+        char last[24], high[24], low[24];
+        if (x->ntrades == 0) {
+            fprintf(out, "%-8s %10llu %8llu %10s %10s %10s\n", x->spec.name, 0ULL, 0ULL, "-", "-", "-");
+            continue;
+        }
+        fprintf(out, "%-8s %10llu %8llu %10s %10s %10s\n", x->spec.name,
+                (unsigned long long)x->volume, (unsigned long long)x->ntrades,
+                format_money(x->last, last, sizeof last),
+                format_money(x->high, high, sizeof high),
+                format_money(x->low, low, sizeof low));
+    }
+}
+
+void engine_write_eod(const Engine *e, FILE *out) {
+    fprintf(out, "trader,symbol,position,cash,mark,pnl\n");
+    for (int t = 0; t < e->naccounts; t++) {
+        const Account *a = &e->accounts[t];
+        for (int s = 0; s < e->nsyms; s++) {
+            if (!a->traded[s]) {
+                continue;
+            }
+            const SymbolState *x = &e->syms[s];
+            int64_t mark = x->ntrades > 0 ? x->last : x->spec.ref;
+            int64_t pnl = a->cash[s] + a->position[s] * mark;
+            char cash[32], mk[32], pl[32];
+            fprintf(out, "%s,%s,%lld,%s,%s,%s\n", a->name, x->spec.name,
+                    (long long)a->position[s], format_money(a->cash[s], cash, sizeof cash),
+                    format_money(mark, mk, sizeof mk), format_money(pnl, pl, sizeof pl));
+        }
     }
 }
