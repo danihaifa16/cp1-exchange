@@ -22,23 +22,23 @@ moved to Ram.
 
 | File | Owner | Notes |
 |---|---|---|
-| `src/book.c`, `include/book.h` | Daniel | |
+| `src/book.c`, `include/exchange/book.h` (official) | Daniel | |
 | `src/exchange/engine.c` | **shared, by function** | see the table below |
-| `src/protocol.c`, `include/protocol.h` | Leonard | |
-| `src/net.c`, `include/net.h` | Leonard | TCP and UDP |
-| `include/types.h` | Leonard | `Price`, `Qty`, `Side`, `Order`, `Trade`, `RejectReason`: the shared vocabulary |
-| `src/queue.c`, `include/queue.h` | Manuel | |
+| `src/protocol.c`, `include/exchange/protocol.h` (official) | Leonard | |
+| `src/net.c`, `include/exchange/net.h` (official), `include/exchange/udp.h` (ours) | Leonard | TCP, and our UDP helpers |
+| `include/exchange/types.h` (official), `include/exchange/common.h` (ours), `include/exchange/log.h` (official) | Leonard | the shared vocabulary |
+| `src/queue.c`, `include/exchange/queue.h` (official) | Manuel | |
 | `src/exchange/main.c` | Manuel | all of it |
 | `src/exchange/engine.h` | Manuel | `Event`, `EngineIO`, the `Engine`/`Account` structs |
-| `src/money.c`, `include/money.h` | Ram | |
+| `src/money.c`, `include/exchange/money.h` (ours) | Ram | |
 | `src/exchange/symbols.c`, `symbols.h` | Ram | |
 | `src/bot/strategies.c` | Ram | the market maker (moved from Pablo) |
-| `CMakeLists.txt`, `CMakePresets.json`, `tools/check.sh`, `tools/leaks.sh` | Ram | how to build and test |
+| `CMakeLists.txt` (the template's, plus our targets), `CMakePresets.json`, `.github/workflows/ci.yml` (official), `tools/check.sh`, `tools/leaks.sh` | Ram | how to build and test |
 | `src/bot/bot.c`, `src/bot/bot.h`, `src/bot/main.c` | Pablo | |
-| `tests/test_book.c` | Daniel | |
-| `tests/test_protocol.c`, `tests/test_net.c` | Leonard | |
-| `tests/test_queue.c`, `tests/e2e.sh` | Manuel | |
-| `tests/test_symbols_money.c`, `tests/test.h`, `tests/symbols.txt` | Ram | |
+| `tests/test_book.c` (official) | Daniel | |
+| `tests/test_protocol.c`, `tests/test_net.c` (official) | Leonard | |
+| `tests/test_queue.c` (official), `tests/e2e.sh` | Manuel | |
+| `tests/test_symbols_money.c`, `tests/test.h`, `tests/cp1_test.h` (official), `tests/symbols.txt` | Ram | |
 | `tests/test_bot.c` | Pablo (core tests) and Ram (`test_mm_*` strategy tests) | |
 | `tests/test_engine.c` | split by test, see the table below | |
 | `REPORT.md`, `ASSUMPTIONS.md` | everyone reads; see the report split in the group's `TASKS.md` | |
@@ -56,10 +56,16 @@ moved to Ram.
 
 | Tests | Owner |
 |---|---|
-| `test_duplicate_ids`, `test_invalid_orders`, `test_unknown_symbol`, `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_self_trade_prevention`, `test_many_live_orders` | Daniel |
+| `own_cross_price` / X6, `test_duplicate_ids`, `test_invalid_orders`, `test_unknown_symbol`, `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_self_trade_prevention`, `test_many_live_orders` | Daniel |
 | `test_market_data_sequence` | Leonard |
 | `test_cancel_on_disconnect`, `test_bad_types` | Manuel |
 | `test_login_ok_and_ack`, `test_login_rejections_close`, `test_order_before_login`, `test_account_survives_reconnect`, `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit` | Ram |
+
+**The official template.** The project follows the course's starter repository:
+- `include/exchange/{types,book,protocol,net,queue,log}.h` are the **contract**, copied unchanged.
+  Never edit them: the instructor's hidden tests compile against them.
+- `tests/test_{book,protocol,net,queue}.c` and `cp1_test.h` are the official public tests.
+- Our additions live in our own headers next to them: `common.h`, `udp.h`, `money.h`.
 
 How to study: open your files next to this guide, read your section, then run your tests
 (`tools/check.sh` runs everything) and try the Q&A questions **out loud** without looking.
@@ -106,7 +112,9 @@ How to study: open your files next to this guide, read your section, then run yo
 
 ## 2. Daniel: order book and order handling
 
-**`src/book.c`**: one symbol's book.
+**`src/book.c`**: one symbol's book, behind the official `include/exchange/book.h`.
+- `struct OrderBook` is **opaque**: its fields are defined only in `book.c`. Other files hold an
+  `OrderBook *` from `book_create()` and can only call the functions in `book.h`.
 - **Data structure:** each side is a **singly linked list sorted best-first**.
   - `bids`: highest price first. `asks`: lowest price first.
   - Inside one price, oldest first.
@@ -118,18 +126,20 @@ How to study: open your files next to this guide, read your section, then run yo
   - `pp = &(*pp)->next` steps forward.
   - Removing the head and removing from the middle is then the same code.
 - `book_submit`:
-  - `book_validate`: side B/S, qty > 0, price > 0, no flag other than IOC.
-  - If the order may rest, `malloc` the node **before** trading. Then an out-of-memory
-    reject leaves the book unchanged.
+  - Returns a `BookStatus`: `BOOK_INVALID` (NULL, qty 0, price 0, side not B/S),
+    `BOOK_DUPLICATE_ID` (that id already rests: `list_has`), `BOOK_NO_MEMORY`, or `BOOK_OK`.
+  - If the order may rest, `malloc` the node **before** trading. Then running out of memory
+    leaves the book unchanged.
   - Loop while the opposite head `crosses`. The traded qty is the **smaller** of the two
     orders. The trade price is the **resting** order's price, never the incoming limit.
-  - The callback reports each trade; a fully filled resting node is unlinked and `free`d.
-  - The remainder rests (`insert_sorted`), unless IOC. An unused node is `free`d (`free(NULL)` is fine).
-  - **X6 self-trade prevention** (`self_trade_prevention`, off unless `--self-trade-prevention`):
-    if the resting order belongs to the same trader, stop. The rest is CANCELLED.
-- `book_cancel`: linear search by id in both lists. `book_cancel_trader`: removes all of one
-  trader's orders (cancel-on-disconnect).
-- `best_level`: the head's price, plus the **sum** of qty of every node at that price.
+  - A fully filled resting node is unlinked and `free`d first, then the callback reports the
+    trade. The book is consistent when the engine hears about it.
+  - The remainder rests (`insert_sorted`) and `*rested` gets its qty, unless IOC. An unused node is
+    `free`d (`free(NULL)` is fine).
+  - `count` tracks resting orders for `book_order_count`.
+- `book_cancel`: linear search by id in both lists; `BOOK_NOT_FOUND` if it isn't there.
+- `best_level`: the head's price, plus the **sum** of qty of every node at that price (in 64 bits).
+  `price` and `qty` may be NULL.
 
 **Costs (big-O), n = resting orders:**
 
@@ -151,8 +161,17 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
   - The book only knows `oid`; the bot only knows its own id.
   - `LiveOrder` (per account, a growable array, `live_add` doubles it with `realloc`) maps one to the other.
   - Once an order is filled or cancelled, `live_remove` forgets it, so the bot may reuse that id.
+- `order_fields_valid`: rule 3's field checks (side B/S, qty > 0, price > 0, only the IOC flag).
 - `settle`: updates position and cash for one side of a trade, then sends that trader's FILL
   (`qty` = filled now, `qty2` = still open).
+  - The official `Trade` doesn't say how much is still open, so `settle` takes it from the
+    engine's own `LiveOrder.open` and subtracts the trade.
+- **X6 self-trade prevention** (only with `--self-trade-prevention`):
+  - `own_cross_price` finds the trader's own resting order on the other side that the new order would reach.
+  - If there is one, the engine submits the order as **IOC** with its limit cut to one tick before
+    that price. So it trades only against **other** traders at better prices, and the rest is
+    CANCELLED. The resting order stays ("cancel newest").
+  - This lives in the engine because the official book has no notion of self-trades.
 - `handle_cancel`: finds the order by client id only (rule 4: symbol not checked) → `book_cancel`
   → CANCELLED with the open qty. Otherwise REJECT `NOT_FOUND`.
 
@@ -162,7 +181,7 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 - *Why does a buyer at 100.03 pay 100.01?* The trade happens at the resting price. The resting order was there first and set the price.
 - *How do you keep time priority?* A new order goes after every order at the same price.
 - *Who frees an `OrderNode`?*
-  - The book frees it when the order is fully filled (`book_submit`), cancelled (`list_cancel`, `list_cancel_trader`), or at `book_destroy`.
+  - The book frees it when the order is fully filled (`book_submit`), cancelled (`list_cancel`), or at `book_destroy`, which also frees the `OrderBook` itself.
   - `engine_destroy` frees the `live` arrays.
 - *Why is the ACK delayed?* The first FILL is sent from inside the trade callback. The ACK must already be out before it.
 
@@ -170,20 +189,23 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 
 ## 3. Leonard: wire protocol, sockets, market data
 
-**`include/types.h`**, the shared vocabulary everyone uses:
-- `Price` and `Qty` are `uint32_t` (prices in ticks); `ClientOrderId` is the bot's id; `OrderId`
-  is our internal id, `uint64_t`.
+**`include/exchange/types.h`** (official), the shared vocabulary everyone uses:
+- `Price`, `Qty` and `OrderId` are `uint32_t` (prices in ticks). `OrderId` is the exchange's
+  internal id. `Order` and `Trade` carry an `owner` (the trader's account index).
+- Ours, in `common.h`: `ClientOrderId` (the bot's own id), `NAME_LEN`, `msg_type_name`.
 - `Side` is `'B'` / `'S'`, the same letter as on the wire. `ORDER_IOC` is bit `0x01`.
-- `RejectReason` numbers are the official ones: INVALID=1, NOT_LOGGED_IN=2, UNKNOWN_SYMBOL=3,
+- `RejectReason` (in the official `protocol.h`) numbers: INVALID=1, NOT_LOGGED_IN=2, UNKNOWN_SYMBOL=3,
   DUPLICATE_ID=4, NOT_FOUND=5, RISK_LIMIT=6, PRICE_BAND=7. They travel in REJECT's `flags` byte.
 
 **`src/protocol.c`**
 - `put_u32` / `get_u32`: big-endian by **shifts**. `value >> 24` is the top byte.
   - In `get_u32`, each byte is cast to `uint32_t` **before** shifting. A byte promoted to a plain `int`
     and shifted 24 places could overflow.
-- `msg_encode`:
+- `msg_encode` returns 0, or **-1** if the type isn't one of the ten letters or the symbol is
+  longer than 8 characters (`strnlen` never reads past the 9-byte array). So nothing malformed
+  can ever be sent.
   - `memset` all 32 bytes to 0 first, because unused fields and the reserved byte must be 0.
-  - Then each field goes at its offset (`OFF_*` in `protocol.h`).
+  - Then each field goes at its offset (the `OFF_*` enum at the top of `protocol.c`).
   - The symbol is copied up to 8 chars; the rest stays 0.
 - `msg_decode`: the reverse.
   - It adds its own `'\0'` after the 8 symbol bytes, because an 8-char symbol has none on the wire.
@@ -197,13 +219,15 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
   - `EINTR` (a signal interrupted the call) means try again.
   - `recv` returning 0 means the peer closed. That's a clean close (0) if nothing of this message
     had arrived yet, and an error (-1) in the middle of a message.
+  - Contract return values: `send_all` / `send_msg` → **0** or -1. `recv_all` / `recv_msg` → 1, 0 or -1.
+    `recv_msg` is also -1 if the 32 bytes don't decode.
 - `tune_socket`:
   - `TCP_NODELAY` sends small messages immediately, instead of Nagle's algorithm batching them.
   - `SO_NOSIGPIPE` (macOS) / `MSG_NOSIGNAL` (Linux): writing to a closed peer returns an error
     instead of killing the process with `SIGPIPE`.
-- `tcp_listen`: `socket` → `SO_REUSEADDR` (restart without waiting for old connections to time out) → `bind` → `listen`.
+- `tcp_listen(port, backlog)`: `socket` → `SO_REUSEADDR` (restart without waiting for old connections to time out) → `bind` → `listen(backlog)`.
 - `tcp_connect`: `getaddrinfo` resolves the host name, then `connect`.
-- UDP:
+- Ours (`udp.h`): `tcp_accept`, `tcp_local_port`, and UDP:
   - `udp_bind`, `udp_resolve`.
   - `udp_send_msg`: one message = one datagram.
   - `udp_recv_msg`: its buffer is **33** bytes, so a datagram longer than 32 can be spotted and ignored.
@@ -231,7 +255,10 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 
 ## 4. Manuel: threads, queue, clean shutdown
 
-**`src/queue.c`**: bounded blocking FIFO, a ring buffer.
+**`src/queue.c`**: bounded blocking FIFO, a ring buffer, behind the official `queue.h`.
+- `struct Queue` is **opaque**. `queue_create(capacity, item_size)` mallocs it and its storage,
+  and returns NULL for a size of 0 or if `capacity × item_size` would overflow. `queue_destroy` frees both.
+- `queue_push` / `queue_pop` return 0, or -1 when closed.
 - `head` = the oldest item; the tail is `(head + count) % capacity`; items are copied in by value (`memcpy`).
 - One mutex `lock` and two condition variables:
   - `not_full`: producers wait here.
@@ -240,7 +267,7 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
   thread can take the slot first, so re-check after waking.
 - `pthread_cond_wait` **unlocks while sleeping** and re-locks before returning.
 - `queue_close`: `closed = true` + **broadcast** both condvars, so *every* sleeper wakes and sees it.
-  - `queue_pop` still delivers what's left, and returns false only when closed **and** empty.
+  - `queue_pop` still delivers what's left, and returns -1 only when closed **and** empty.
 - `queue_size` reads under the lock, because reading without it would be a data race that TSan reports.
 
 **`src/exchange/main.c`**: the threads around the engine.
@@ -455,8 +482,8 @@ bot would count from zero and no longer match `eod.csv`.
 
 ## 7. Honest limitations (say them before you're asked)
 
-- The headers are in `include/`, not the course's `include/exchange/`. The project was built from
-  the handout before the starter repository existed (see `ASSUMPTIONS.md`).
+- The project was first built from the handout, then moved onto the official template on 2 Dec
+  (see `ASSUMPTIONS.md`). Our own earlier library tests were replaced by the official public tests.
 - `book.c` is a sorted linked list: submit and cancel are O(n). A hash map for O(1) cancel (X2)
   and price levels would be the next step.
 - Self-trade prevention (X6) is off unless the exchange runs with `--self-trade-prevention`.
