@@ -84,6 +84,7 @@ static int tcp_send(const Message *m, void *ctx) {
 
 typedef struct {
     const char *host, *name, *symbol, *strategy;
+    const char *ledger; /* our trade ledger; NULL = <name>-trades.csv */
     uint16_t port, md_port;
     long duration_s; /* 0 = until Ctrl-C */
     bool quiet;
@@ -95,7 +96,8 @@ static void usage(const char *prog) {
             "usage: %s --name NAME [--host H] [--port N] [--md-port N] [--symbol S]\n"
             "          [--strategy mm|random|buy|sell] [--interval-ms N] [--qty N]\n"
             "          [--max-pos N] [--price P] [--spread TICKS] [--skew TICKS] [--requote TICKS]\n"
-            "          [--count N] [--duration S] [--seed N] [--quiet]\n", prog);
+            "          [--count N] [--duration S] [--seed N] [--quiet]\n"
+            "          [--ledger FILE] [--backoff-ms N] [--max-traded SHARES]\n", prog);
 }
 
 /* Whole number in [min, max]. */
@@ -124,6 +126,8 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->p.spread = 5;
     o->p.skew = 2;
     o->p.requote = 2;
+    o->p.backoff_ms = 2000;
+    o->p.max_traded = 0; /* no cap unless asked */
     o->p.count = 1;
     o->p.seed = (unsigned)time(NULL) ^ (unsigned)getpid();
     static const struct option longopts[] = {
@@ -134,6 +138,9 @@ static int parse_options(int argc, char **argv, Options *o) {
         {"max-pos", required_argument, NULL, 'M'},  {"price", required_argument, NULL, 'P'},
         {"spread", required_argument, NULL, 'w'},   {"skew", required_argument, NULL, 'k'},
         {"requote", required_argument, NULL, 'R'},
+        {"ledger", required_argument, NULL, 'L'},
+        {"backoff-ms", required_argument, NULL, 'B'},
+        {"max-traded", required_argument, NULL, 'T'},
         {"count", required_argument, NULL, 'c'},    {"duration", required_argument, NULL, 'd'},
         {"seed", required_argument, NULL, 'r'},     {"quiet", no_argument, NULL, 'Q'},
         {"help", no_argument, NULL, 'h'},           {NULL, 0, NULL, 0},
@@ -155,6 +162,9 @@ static int parse_options(int argc, char **argv, Options *o) {
         case 'w': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.spread = (Price)v; break;
         case 'k': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.skew = (Price)v; break;
         case 'R': if (!num(optarg, 1, 1000000, &v)) return -1; o->p.requote = (Price)v; break;
+        case 'L': o->ledger = optarg; break;
+        case 'B': if (!num(optarg, 1, 600000, &v)) return -1; o->p.backoff_ms = (long)v; break;
+        case 'T': if (!num(optarg, 0, INT64_MAX, &v)) return -1; o->p.max_traded = (uint64_t)v; break;
         case 'c': if (!num(optarg, 1, 1000000, &v)) return -1; o->p.count = (long)v; break;
         case 'd': if (!num(optarg, 0, 86400, &v)) return -1; o->duration_s = (long)v; break;
         case 'r': if (!num(optarg, 0, UINT32_MAX, &v)) return -1; o->p.seed = (unsigned)v; break;
@@ -266,6 +276,22 @@ int main(int argc, char **argv) {
     static Bot bot;
     bot_init(&bot, o.name, o.symbol, &o.p, strategy_by_name(o.strategy), tcp_send, &fd);
     bot.verbose = !o.quiet;
+
+    /* Our own trade ledger (S27): one line per FILL, to compare with the
+     * exchange's trades.csv. "w" truncates at open: one file per run. */
+    char ledger_path[64];
+    if (o.ledger == NULL) {
+        snprintf(ledger_path, sizeof ledger_path, "%s-trades.csv", o.name);
+        o.ledger = ledger_path;
+    }
+    FILE *ledger = fopen(o.ledger, "w");
+    if (ledger == NULL || bot_set_ledger(&bot, ledger) != 0) {
+        perror(o.ledger);
+        if (ledger != NULL) fclose(ledger);
+        close(fd);
+        close(ufd);
+        return 1;
+    }
     printf("%s logged in, trading %s with strategy '%s'\n", o.name, o.symbol, o.strategy);
     fflush(stdout);
 
@@ -327,5 +353,11 @@ int main(int argc, char **argv) {
     close(fd);
     close(ufd);
     bot_report(&bot, stdout);
+    printf("%s: %llu fill(s) written to %s\n", o.name, (unsigned long long)bot.ledger_rows, o.ledger);
+    bot_set_ledger(&bot, NULL);
+    if (fclose(ledger) != 0) {
+        perror(o.ledger);
+        return 1;
+    }
     return 0;
 }
