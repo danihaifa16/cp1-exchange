@@ -37,7 +37,7 @@
 typedef struct {
     pid_t pid;
     int fd;           /* read end of this child's pipe, -1 once it hit EOF */
-    char name[SYMBOL_LEN + 1];
+    char name[32];    /* "<prefix><n>": at most 8 chars (parse_options checks) */
     char strategy[32];
     char *out;        /* everything the child printed (malloc'd, grows) */
     size_t len, cap;
@@ -94,7 +94,7 @@ static void run_child(const Options *o, int i, int write_fd, const Child *kids, 
     }
     close(write_fd); /* stdout is now the only write end this process holds */
 
-    char name[SYMBOL_LEN + 1], spread[8], seed[12];
+    char name[32], spread[16], seed[16]; /* roomy: the compiler cannot see our limits */
     snprintf(name, sizeof name, "%s%d", o->prefix, i + 1);
     snprintf(spread, sizeof spread, "%d", 1 + i % 3);
     snprintf(seed, sizeof seed, "%d", 1000 + i);
@@ -117,7 +117,7 @@ static bool find_report(const Child *c, char *position, char *cash, char *pnl, s
     if (c->out == NULL) {
         return false;
     }
-    char key[SYMBOL_LEN + 2];
+    char key[40];
     snprintf(key, sizeof key, "%s,", c->name);
     for (const char *line = c->out; line != NULL && *line != '\0';) {
         const char *end = strchr(line, '\n');
