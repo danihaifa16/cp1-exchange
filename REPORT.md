@@ -1,7 +1,7 @@
 # Project Report — Group yahubot
 
 **Members:** Daniel (danihaifa16) · Leonard (GitHub username) · Manuel (GitHub username) · Ram (GitHub username) · Pablo (PabloYacobi)
-**Final tag:** `final` · **Stretch goals done:** X6
+**Final tag:** `final` · **Stretch goals done:** X3, X6
 
 > **Draft.** Sections 1–4 describe the code as it is. Every member should
 > read and rewrite them in the group's own words. Sections 5 and 6 must be
@@ -104,6 +104,7 @@ locks, and replies for one order can't interleave or arrive out of order
 | S4 | Done | per-symbol summary on shutdown, `eod.csv` with the six columns |
 | S5 | Done | market maker with skew and position limit, parameters from the command line |
 | X6 | Done | `--self-trade-prevention`, in the engine (`own_cross_price` in `engine.c`): the order trades only against better prices than the trader's own resting order, the rest is CANCELLED. Report must explain *why* exchanges prevent self-trades |
+| X3 | Done | `src/launch/main.c`: `fork` + `dup2` + `execv` N bots with different strategies, one pipe each, read together with `poll`, every child `waitpid`ed, P&L table; checked in `tests/e2e.sh` against `eod.csv` |
 
 Known limitations: see `ASSUMPTIONS.md` section 2 (e.g. a bot that stops reading can stall the engine's blocking `send`).
 
@@ -181,3 +182,6 @@ Rows below: who, tool, what was asked, what was kept, how it was checked.
 | 19 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | The bot did not notice the end of a practice session (its connection stayed open after the exchange shut down) and lost ~43 % of market data: fix both | `enable_keepalive` and a 4 MB UDP receive buffer in `src/bot/main.c` | `tools/check.sh` (ASan + TSan); 19:30 session: bot's position/cash equal to eod.csv (-19, 1893.29); re-run in the 20:00 session |
 | 20 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | 213 "not found" rejects in the 20:00 session: only replace a quote when its price is off by `--requote` ticks; rebalance STUDY.md so every file has one owner and the five parts are even | `keep_quote` in `src/bot/strategies.c`, `--requote` in `src/bot/main.c`, `test_mm_requote_threshold`; `STUDY.md` | `tools/check.sh` (ASan + TSan); 20:00 session: position/cash equal to eod.csv (-21, 1755.20); re-run in the 21:00 session |
 | 21 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | Move the project onto the official starter template so the hidden library tests compile: official headers and public tests unchanged, library adapted to the contract, X6 moved to the engine, template CMake + CI | `include/exchange/*` (official, plus our `common.h`, `udp.h`), `src/book.c`, `src/queue.c`, `src/net.c`, `src/protocol.c`, `src/exchange/engine.c`, `src/exchange/main.c`, `src/bot/main.c`, `CMakeLists.txt`, `.github/workflows/ci.yml` | README build commands: no warnings; all 8 tests (4 official + ours) pass under ASan and TSan locally and in the template's CI on Ubuntu |
+| 22 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | Apply session 27 to the bot: its own trade ledger consistent with the exchange's, adapt to unpublished limits (pause a side after RISK_LIMIT / PRICE_BAND, doubling), optional --max-traded, rejects by reason in the summary | `src/bot/bot.c`, `bot.h`, `main.c`, `strategies.c` (`on_reject`, `mm_reject`, `may_trade`), 3 tests in `tests/test_bot.c`, ledger checks in `tests/e2e.sh` | all tests under ASan + TSan |
+| 23 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | Stretch X3 (session 20): launcher that forks/execs N bots and collects their P&L through pipes | `src/launch/main.c`, `CMakeLists.txt`, `tests/e2e.sh` | e2e: 4 children exit 0 and match eod.csv; ASan + TSan |
+| 24 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | STUDY.md: owners for the new code, and Q&A answers for the three defense topics from session 27 (concurrency, protocol/framing, TCP/UDP) in the course's terms | `STUDY.md` | checked against the code and the session notes |
