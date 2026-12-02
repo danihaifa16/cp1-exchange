@@ -4,6 +4,7 @@
 set -u
 EX=$1; BOT=$2; T=$3
 D=$(mktemp -d)
+cd "$D" || exit 1   # bots write their <name>-trades.csv ledger here
 P=$(( 20000 + RANDOM % 20000 )); MD=$((P + 1))
 fail() { echo "FAIL: $*"; echo "--- exchange.log ---"; tail -40 "$D/exchange.log"; exit 1; }
 bot() { "$BOT" --port "$P" --md-port "$MD" "$@"; }
@@ -25,6 +26,9 @@ echo "$line" | grep -Eq '^1,[0-9]{13},ACME,100\.01,40,dana,ana,B$' || fail "bad 
 grep -q "BOUGHT 40 @ 100.01" "$D/dana.log" || fail "dana saw no FILL"
 grep -q "SOLD 40 @ 100.01" "$D/ana.log" || fail "ana saw no FILL"
 grep -q "dana,ACME position=40 cash=-4000.40" "$D/dana.log" || fail "dana's final position"
+# S27: each bot keeps its own ledger, consistent with the exchange's trades.csv.
+grep -Eq '^1,[0-9]{13},ACME,B,100\.01,40,[0-9]+,40,-4000\.40$' "$D/dana-trades.csv" || fail "dana's ledger: $(cat "$D/dana-trades.csv")"
+grep -Eq '^1,[0-9]{13},ACME,S,100\.01,40,[0-9]+,-40,4000\.40$' "$D/ana-trades.csv" || fail "ana's ledger: $(cat "$D/ana-trades.csv")"
 
 # 2. Cancel-on-disconnect: a bot killed with resting orders.
 "$BOT" --port "$P" --md-port "$MD" --name cris --strategy sell --price 101.00 --qty 10 >"$D/cris.log" 2>&1 &

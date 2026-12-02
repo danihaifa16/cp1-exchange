@@ -5,11 +5,34 @@
  *   buy / sell  place `count` orders at --price (demos, checkpoint 2)
  *   random      random side/price around the mid (core requirement C3)
  *   mm          S5 market maker: quote both sides around the mid, skew the
- *               prices to unload inventory, respect a position limit
+ *               prices to unload inventory, respect a position limit, and
+ *               back off when the exchange refuses its orders
  */
 #include <string.h>
+#include <time.h>
 
 #include "bot.h"
+
+/* Milliseconds on a clock that never jumps (for pauses). */
+static int64_t mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* Index into Bot.paused_until / Bot.backoff: 0 = buy side, 1 = sell side. */
+static int side_index(Side side) {
+    return side == SIDE_BUY ? 0 : 1;
+}
+
+/* May we place a new order on this side now? No while it is paused after a
+ * reject, and no once --max-traded shares have traded (0 = no cap). */
+static int may_trade(const Bot *b, Side side) {
+    if (b->p.max_traded > 0 && b->traded + b->p.qty > b->p.max_traded) {
+        return 0;
+    }
+    return mono_ms() >= b->paused_until[side_index(side)];
+}
 
 /* Small portable random generator (rand() is not reentrant-safe on every
  * libc and its quality varies; this is the classic LCG). */
@@ -134,17 +157,42 @@ static void mm_timer(Bot *b) {
     if (s->bid != 0 && ask <= (int64_t)s->bid) ask = (int64_t)s->bid + 1;
     if (bid < 1) bid = 1;
     if (ask <= bid) ask = bid + 1;
-    keep_quote(b, SIDE_BUY, (Price)bid, within_limit(b, 0, SIDE_BUY, b->p.qty));
-    keep_quote(b, SIDE_SELL, (Price)ask, within_limit(b, 0, SIDE_SELL, b->p.qty));
+    keep_quote(b, SIDE_BUY, (Price)bid,
+               within_limit(b, 0, SIDE_BUY, b->p.qty) && may_trade(b, SIDE_BUY));
+    keep_quote(b, SIDE_SELL, (Price)ask,
+               within_limit(b, 0, SIDE_SELL, b->p.qty) && may_trade(b, SIDE_SELL));
+}
+
+/* The exchange refused one of our orders. Its limits are not published and
+ * may change (S27: "the bot has to adapt at runtime"), so instead of sending
+ * the same refused order every tick, pause that side: 2 s the first time,
+ * then twice as long each time it happens again, at most 60 s. A fill on
+ * that side shows the market accepts us again and resets the pause. */
+static void mm_reject(Bot *b, Side side, uint8_t reason) {
+    if (reason != REJ_RISK_LIMIT && reason != REJ_PRICE_BAND) {
+        return; /* other reasons are not about limits: nothing to adapt */
+    }
+    int k = side_index(side);
+    long first = b->p.backoff_ms > 0 ? b->p.backoff_ms : 2000;
+    b->backoff[k] = b->backoff[k] == 0 ? first : b->backoff[k] * 2;
+    if (b->backoff[k] > 60000) {
+        b->backoff[k] = 60000;
+    }
+    b->paused_until[k] = mono_ms() + b->backoff[k];
+}
+
+static void mm_fill(Bot *b, int sym, const Message *fill) {
+    (void)sym;
+    b->backoff[side_index((Side)fill->side)] = 0;
 }
 
 /* ---- the table ----------------------------------------------------------- */
 
 static const Strategy STRATEGIES[] = {
-    {"buy", buy_timer, NULL, NULL},
-    {"sell", sell_timer, NULL, NULL},
-    {"random", random_timer, NULL, NULL},
-    {"mm", mm_timer, NULL, NULL},
+    {"buy", buy_timer, NULL, NULL, NULL},
+    {"sell", sell_timer, NULL, NULL, NULL},
+    {"random", random_timer, NULL, NULL, NULL},
+    {"mm", mm_timer, NULL, mm_fill, mm_reject},
 };
 
 const Strategy *strategy_by_name(const char *name) {

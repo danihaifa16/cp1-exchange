@@ -51,6 +51,8 @@ typedef struct {
     Price price;         /* starting/fallback price */
     long count;          /* buy/sell strategies: how many orders */
     unsigned seed;       /* random numbers */
+    long backoff_ms;     /* market maker: first pause after a RISK_LIMIT / PRICE_BAND reject */
+    uint64_t max_traded; /* stop placing orders once this many shares traded (0 = no cap) */
 } BotParams;
 
 typedef struct Bot Bot;
@@ -61,6 +63,9 @@ typedef struct {
     void (*on_timer)(Bot *bot);                      /* every interval_ms */
     void (*on_quote)(Bot *bot, int sym);             /* after a QUOTE */
     void (*on_fill)(Bot *bot, int sym, const Message *fill);
+    /* A NEW_ORDER was refused: `side` of that order, `reason` = RejectReason.
+     * Lets the strategy adapt at run time to limits it was never told. */
+    void (*on_reject)(Bot *bot, Side side, uint8_t reason);
 } Strategy;
 
 /* How the core sends a message: returns 1 on success, -1 on failure. */
@@ -86,6 +91,12 @@ struct Bot {
     uint64_t md_gaps;        /* messages missed (S1 gap detection) */
     uint64_t md_stale;       /* duplicates / out of order, ignored */
     uint64_t fills, rejects;
+    uint64_t rejects_by_reason[8]; /* index = RejectReason (REJ_INVALID .. REJ_PRICE_BAND) */
+    uint64_t traded;         /* shares bought + sold, for --max-traded */
+    FILE *ledger;            /* our own trade ledger (one line per FILL), or NULL */
+    uint64_t ledger_rows;
+    int64_t paused_until[2]; /* market maker: [0] buy side, [1] sell side, monotonic ms */
+    long backoff[2];         /* market maker: current pause length per side, ms */
     bool sent_count_done;    /* buy/sell strategies: finished placing */
     long placed;             /* orders placed so far */
 };
@@ -128,6 +139,11 @@ Price bot_mark(const Bot *b, int sym);
 
 /* cash + position * mark, in ticks. */
 int64_t bot_pnl(const Bot *b, int sym);
+
+/* Write our trade ledger to `f` (opened by the caller, who also closes it):
+ * a header now, then one flushed line per FILL, like the exchange's
+ * trades.csv. Returns 0, or -1 if the header could not be written. */
+int bot_set_ledger(Bot *b, FILE *f);
 
 /* Final report: position, cash and P&L per symbol traded. */
 void bot_report(const Bot *b, FILE *out);
