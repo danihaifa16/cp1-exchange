@@ -1,5 +1,5 @@
 /* money.c - integer price parsing and money formatting. */
-#include "money.h"
+#include "exchange/money.h"
 
 #include <stdio.h>
 #include <time.h>

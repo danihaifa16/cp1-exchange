@@ -11,7 +11,7 @@
 #define CP1_SYMBOLS_H
 
 #include <stddef.h>
-#include "types.h"
+#include "exchange/types.h"
 
 #define MAX_SYMBOLS 16
 

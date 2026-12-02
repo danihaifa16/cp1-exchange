@@ -5,7 +5,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "money.h"
+#include "exchange/money.h"
 
 /* Valid symbol: 1..8 characters, each A-Z, 0-9 or '.'. */
 static int valid_symbol(const char *s, size_t len) {

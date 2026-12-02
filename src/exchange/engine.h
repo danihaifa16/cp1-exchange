@@ -13,9 +13,11 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "book.h"
-#include "net.h"
-#include "protocol.h"
+#include "exchange/book.h"
+#include "exchange/common.h"
+#include "exchange/net.h"
+#include "exchange/protocol.h"
+#include "exchange/udp.h"
 #include "symbols.h"
 
 #define MAX_CLIENTS 64      /* simultaneous connections (handout: at least 8) */
@@ -61,6 +63,7 @@ typedef struct {
     OrderId oid;             /* our internal id */
     int sym;                 /* index into Engine.syms */
     Side side;
+    Price price;             /* limit price (for self-trade prevention) */
     Qty open;                /* quantity still open */
 } LiveOrder;
 
@@ -76,7 +79,7 @@ typedef struct {
 
 typedef struct {
     SymbolSpec spec;
-    Book book;
+    OrderBook *book;      /* owned: book_create in engine_init, book_destroy in engine_destroy */
     Price last;           /* last trade price, 0 before the first trade */
     Price high, low;
     uint64_t volume;      /* shares traded */
@@ -111,8 +114,9 @@ typedef struct {
     Message ack_msg;
 } Engine;
 
-/* Set up. Writes the trades.csv header if `trades` is not NULL. */
-void engine_init(Engine *e, const EngineConfig *cfg, const EngineIO *io, FILE *trades, FILE *log);
+/* Set up. Writes the trades.csv header if `trades` is not NULL.
+ * Returns 0, or -1 if a book could not be allocated (nothing to free). */
+int engine_init(Engine *e, const EngineConfig *cfg, const EngineIO *io, FILE *trades, FILE *log);
 
 /* Free everything the engine owns (books, live-order arrays). */
 void engine_destroy(Engine *e);

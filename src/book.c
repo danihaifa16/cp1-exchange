@@ -1,5 +1,6 @@
 /*
  * book.c - price-time priority matching for one symbol.
+ * Contract: include/exchange/book.h (official, unchanged).
  *
  * Design (the report must explain these):
  *  - Best price quickly: each side is a list SORTED best-first, so the best
@@ -19,15 +20,35 @@
  *   pp = &(*pp)->next   step forward
  * so inserting/removing at the head or in the middle is the same code.
  */
-#include "book.h"
+#include "exchange/book.h"
 
+#include <stdbool.h>
+#include <stdint.h>
 #include <stdlib.h>
 
-/* Both lists empty, self-trade prevention off. */
-void book_init(Book *book) {
+/* One resting order in a sorted singly linked list. */
+typedef struct OrderNode {
+    Order order;            /* order.qty = quantity still open */
+    struct OrderNode *next;
+} OrderNode;
+
+/* Opaque in book.h: only this file sees the fields. */
+struct OrderBook {
+    OrderNode *bids; /* buy orders: highest price first, oldest first within a price */
+    OrderNode *asks; /* sell orders: lowest price first, oldest first within a price */
+    size_t count;    /* resting orders, both sides */
+};
+
+/* An empty book: both lists NULL. NULL if out of memory. */
+OrderBook *book_create(void) {
+    OrderBook *book = malloc(sizeof *book);
+    if (book == NULL) {
+        return NULL;
+    }
     book->bids = NULL;
     book->asks = NULL;
-    book->self_trade_prevention = false;
+    book->count = 0;
+    return book;
 }
 
 /* Free one list node by node (save `next` before freeing). */
@@ -39,26 +60,24 @@ static void free_list(OrderNode *node) {
     }
 }
 
-/* Free both sides. */
-void book_destroy(Book *book) {
+/* Free both sides, then the book. book_destroy(NULL) does nothing. */
+void book_destroy(OrderBook *book) {
+    if (book == NULL) {
+        return;
+    }
     free_list(book->bids);
     free_list(book->asks);
-    book->bids = NULL;
-    book->asks = NULL;
+    free(book);
 }
 
-/* Field checks required by handout rule 3. */
-RejectReason book_validate(const Order *order) {
-    if (order->side != SIDE_BUY && order->side != SIDE_SELL) {
-        return REJ_INVALID;
+/* Is a resting order with this id in this list? */
+static bool list_has(const OrderNode *node, OrderId id) {
+    for (; node != NULL; node = node->next) {
+        if (node->order.id == id) {
+            return true;
+        }
     }
-    if (order->qty == 0 || order->price == 0) {
-        return REJ_INVALID;
-    }
-    if ((order->flags & ~ORDER_IOC) != 0) {
-        return REJ_INVALID; /* some bit other than IOC is set */
-    }
-    return REJ_NONE;
+    return false;
 }
 
 /* Does an incoming order at `price` trade with a resting order at `resting`?
@@ -75,7 +94,7 @@ static bool goes_before(Side side, Price price, Price cur) {
 }
 
 /* Insert a node at its price-time position. */
-static void insert_sorted(Book *book, OrderNode *node) {
+static void insert_sorted(OrderBook *book, OrderNode *node) {
     OrderNode **pp = (node->order.side == SIDE_BUY) ? &book->bids : &book->asks;
     while (*pp != NULL &&
            !goes_before(node->order.side, node->order.price, (*pp)->order.price)) {
@@ -86,88 +105,86 @@ static void insert_sorted(Book *book, OrderNode *node) {
 }
 
 /* The main operation. */
-RejectReason book_submit(Book *book, const Order *order,
-                         TradeCallback on_trade, void *ctx, SubmitResult *result) {
-    RejectReason why = book_validate(order);
-    if (why != REJ_NONE) {
-        return why;
+BookStatus book_submit(OrderBook *book, const Order *order,
+                       TradeCallback on_trade, void *ctx, Qty *rested) {
+    if (rested != NULL) {
+        *rested = 0;
+    }
+    /* Field checks (book.h): side B/S, qty and price above 0. */
+    if (book == NULL || order == NULL || order->qty == 0 || order->price == 0 ||
+        (order->side != SIDE_BUY && order->side != SIDE_SELL)) {
+        return BOOK_INVALID;
+    }
+    if (list_has(book->bids, order->id) || list_has(book->asks, order->id)) {
+        return BOOK_DUPLICATE_ID; /* ids must be unique among resting orders */
     }
     bool ioc = (order->flags & ORDER_IOC) != 0;
 
     /* Allocate the node BEFORE trading if the order may rest, so an
-     * out-of-memory reject leaves the book unchanged. */
+     * out-of-memory failure leaves the book unchanged. */
     OrderNode *node = NULL;
     if (!ioc) {
         node = malloc(sizeof *node);
         if (node == NULL) {
-            return REJ_INVALID;
+            return BOOK_NO_MEMORY;
         }
     }
 
     Order in = *order;  /* working copy: in.qty shrinks as it fills */
-    Qty filled = 0;
-    bool self_trade = false;
     OrderNode **opposite = (in.side == SIDE_BUY) ? &book->asks : &book->bids;
 
     /* Walk the other side from the best price while the prices cross. */
     while (in.qty > 0 && *opposite != NULL &&
            crosses(in.side, in.price, (*opposite)->order.price)) {
         Order *rest = &(*opposite)->order;
-        if (book->self_trade_prevention && rest->trader == in.trader) {
-            self_trade = true; /* X6: stop; the remainder is cancelled below */
-            break;
-        }
         Qty q = in.qty < rest->qty ? in.qty : rest->qty; /* the smaller of the two */
         in.qty -= q;
         rest->qty -= q;
-        filled += q;
 
         Trade t;
         t.price = rest->price; /* the RESTING order's price, never the limit */
         t.qty = q;
         t.aggressor = in.side;
         if (in.side == SIDE_BUY) {
-            t.buy_id = in.id;    t.buyer = in.trader;    t.buy_left = in.qty;
-            t.sell_id = rest->id; t.seller = rest->trader; t.sell_left = rest->qty;
+            t.buy_id = in.id;     t.buy_owner = in.owner;
+            t.sell_id = rest->id; t.sell_owner = rest->owner;
         } else {
-            t.sell_id = in.id;   t.seller = in.trader;   t.sell_left = in.qty;
-            t.buy_id = rest->id;  t.buyer = rest->trader;  t.buy_left = rest->qty;
-        }
-        if (on_trade != NULL) {
-            on_trade(&t, ctx);
+            t.sell_id = in.id;    t.sell_owner = in.owner;
+            t.buy_id = rest->id;  t.buy_owner = rest->owner;
         }
         if (rest->qty == 0) { /* fully filled resting order leaves the book */
             OrderNode *done = *opposite;
             *opposite = done->next;
             free(done);
+            book->count--;
+        }
+        /* Report AFTER the book is consistent; the callback must not call
+         * back into the book (book.h). */
+        if (on_trade != NULL) {
+            on_trade(&t, ctx);
         }
     }
 
-    bool rested = false;
-    if (in.qty > 0 && !ioc && !self_trade) {
+    if (in.qty > 0 && !ioc) {
         node->order = in;  /* rest the remainder with its reduced qty */
         insert_sorted(book, node);
-        rested = true;
+        book->count++;
+        if (rested != NULL) {
+            *rested = in.qty;
+        }
     } else {
         free(node);        /* not needed; free(NULL) is allowed */
     }
-
-    if (result != NULL) {
-        result->filled = filled;
-        result->remaining = in.qty;
-        result->rested = rested;
-        result->self_trade = self_trade;
-    }
-    return REJ_NONE;
+    return BOOK_OK;
 }
 
 /* Unlink and free the node with this id from one list. */
-static bool list_cancel(OrderNode **pp, OrderId id, Qty *open_qty) {
+static bool list_cancel(OrderNode **pp, OrderId id, Qty *cancelled) {
     for (; *pp != NULL; pp = &(*pp)->next) {
         if ((*pp)->order.id == id) {
             OrderNode *gone = *pp;
-            if (open_qty != NULL) {
-                *open_qty = gone->order.qty;
+            if (cancelled != NULL) {
+                *cancelled = gone->order.qty;
             }
             *pp = gone->next;
             free(gone);
@@ -177,65 +194,50 @@ static bool list_cancel(OrderNode **pp, OrderId id, Qty *open_qty) {
     return false;
 }
 
-/* Cancel by internal id: look in bids, then in asks. */
-bool book_cancel(Book *book, OrderId id, Qty *open_qty) {
-    return list_cancel(&book->bids, id, open_qty) ||
-           list_cancel(&book->asks, id, open_qty);
-}
-
-/* Remove every node of one trader. Advance pp only when keeping a node:
- * after an unlink, *pp already is the next node. */
-static int list_cancel_trader(OrderNode **pp, uint32_t trader) {
-    int removed = 0;
-    while (*pp != NULL) {
-        if ((*pp)->order.trader == trader) {
-            OrderNode *gone = *pp;
-            *pp = gone->next;
-            free(gone);
-            removed++;
-        } else {
-            pp = &(*pp)->next;
-        }
+/* Cancel by id: look in bids, then in asks. */
+BookStatus book_cancel(OrderBook *book, OrderId id, Qty *cancelled) {
+    if (cancelled != NULL) {
+        *cancelled = 0;
     }
-    return removed;
+    if (book == NULL) {
+        return BOOK_INVALID;
+    }
+    if (list_cancel(&book->bids, id, cancelled) || list_cancel(&book->asks, id, cancelled)) {
+        book->count--;
+        return BOOK_OK;
+    }
+    return BOOK_NOT_FOUND;
 }
 
-/* Cancel-on-disconnect helper. */
-int book_cancel_trader(Book *book, uint32_t trader) {
-    return list_cancel_trader(&book->bids, trader) +
-           list_cancel_trader(&book->asks, trader);
-}
-
-/* Head price of a sorted list plus the qty of every node at that price. */
-static bool best_level(const OrderNode *node, Price *price, Qty *qty) {
-    *price = 0;
-    *qty = 0;
+/* Head price of a sorted list plus the qty of every node at that price.
+ * price and qty may be NULL (book.h). */
+static int best_level(const OrderNode *node, Price *price, Qty *qty) {
     if (node == NULL) {
-        return false;
+        return 0;
     }
     Price p = node->order.price;
-    Qty total = 0;
+    uint64_t total = 0; /* 64 bits: many orders at one price cannot overflow */
     for (; node != NULL && node->order.price == p; node = node->next) {
         total += node->order.qty;
     }
-    *price = p;
-    *qty = total;
-    return true;
-}
-
-bool book_best_bid(const Book *book, Price *price, Qty *qty) {
-    return best_level(book->bids, price, qty);
-}
-
-bool book_best_ask(const Book *book, Price *price, Qty *qty) {
-    return best_level(book->asks, price, qty);
-}
-
-/* Count the nodes on one side. */
-int book_count(const Book *book, Side side) {
-    int n = 0;
-    for (const OrderNode *x = (side == SIDE_BUY) ? book->bids : book->asks; x != NULL; x = x->next) {
-        n++;
+    if (price != NULL) {
+        *price = p;
     }
-    return n;
+    if (qty != NULL) {
+        *qty = total > UINT32_MAX ? UINT32_MAX : (Qty)total;
+    }
+    return 1;
+}
+
+int book_best_bid(const OrderBook *book, Price *price, Qty *qty) {
+    return book != NULL ? best_level(book->bids, price, qty) : 0;
+}
+
+int book_best_ask(const OrderBook *book, Price *price, Qty *qty) {
+    return book != NULL ? best_level(book->asks, price, qty) : 0;
+}
+
+/* Number of resting orders, both sides together. */
+size_t book_order_count(const OrderBook *book) {
+    return book != NULL ? book->count : 0;
 }

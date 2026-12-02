@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "money.h"
+#include "exchange/money.h"
 
 /* printf to the log if there is one. */
 #define LOG(e, ...)                         \
@@ -23,7 +23,7 @@
  * Setup and teardown
  * ====================================================================== */
 
-void engine_init(Engine *e, const EngineConfig *cfg, const EngineIO *io, FILE *trades, FILE *log) {
+int engine_init(Engine *e, const EngineConfig *cfg, const EngineIO *io, FILE *trades, FILE *log) {
     memset(e, 0, sizeof *e);
     e->cfg = *cfg;
     e->io = *io;
@@ -32,8 +32,13 @@ void engine_init(Engine *e, const EngineConfig *cfg, const EngineIO *io, FILE *t
     e->nsyms = cfg->nsymbols;
     for (int i = 0; i < e->nsyms; i++) {
         e->syms[i].spec = cfg->symbols[i];
-        book_init(&e->syms[i].book);
-        e->syms[i].book.self_trade_prevention = cfg->self_trade_prevention;
+        e->syms[i].book = book_create();
+        if (e->syms[i].book == NULL) {
+            for (int j = 0; j < i; j++) {
+                book_destroy(e->syms[j].book);
+            }
+            return -1;
+        }
     }
     for (int i = 0; i < MAX_CLIENTS; i++) {
         e->conns[i].trader = -1;
@@ -42,11 +47,13 @@ void engine_init(Engine *e, const EngineConfig *cfg, const EngineIO *io, FILE *t
         fprintf(trades, "trade_id,time_ms,symbol,price,qty,buyer,seller,aggressor\n");
         fflush(trades);
     }
+    return 0;
 }
 
 void engine_destroy(Engine *e) {
     for (int i = 0; i < e->nsyms; i++) {
-        book_destroy(&e->syms[i].book);
+        book_destroy(e->syms[i].book);
+        e->syms[i].book = NULL;
     }
     for (int i = 0; i < e->naccounts; i++) {
         free(e->accounts[i].live);
@@ -196,8 +203,8 @@ static void publish_quote(Engine *e, int sym) {
     Message q = {0};
     q.type = MSG_QUOTE;
     memcpy(q.symbol, e->syms[sym].spec.name, sizeof q.symbol);
-    book_best_bid(&e->syms[sym].book, &q.price, &q.qty);
-    book_best_ask(&e->syms[sym].book, &q.price2, &q.qty2);
+    book_best_bid(e->syms[sym].book, &q.price, &q.qty);
+    book_best_ask(e->syms[sym].book, &q.price2, &q.qty2);
     publish(e, &q);
 }
 
@@ -209,11 +216,14 @@ static void publish_quote(Engine *e, int sym) {
 typedef struct {
     Engine *e;
     int sym;
+    Qty filled; /* how much of the incoming order has traded so far */
 } TradeCtx;
 
-/* Update one side of a trade: account, live order, FILL message. */
+/* Update one side of a trade: account, live order, FILL message.
+ * The live order's `open` tells how much is left after this trade (the
+ * official Trade does not carry it): that goes in the FILL's qty2. */
 static void settle(Engine *e, int sym, int trader, OrderId oid, Side side,
-                   const Trade *t, Qty left) {
+                   const Trade *t) {
     Account *a = &e->accounts[trader];
     int64_t value = (int64_t)t->qty * (int64_t)t->price; /* 64-bit BEFORE multiplying */
     if (side == SIDE_BUY) {
@@ -227,8 +237,10 @@ static void settle(Engine *e, int sym, int trader, OrderId oid, Side side,
 
     int i = live_find_oid(a, oid);
     ClientOrderId cid = 0;
+    Qty left = 0;
     if (i >= 0) {
         cid = a->live[i].client_id;
+        left = a->live[i].open > t->qty ? a->live[i].open - t->qty : 0;
         a->live[i].open = left;
         if (left == 0) {
             live_remove(a, i); /* filled: its id may be reused */
@@ -236,7 +248,7 @@ static void settle(Engine *e, int sym, int trader, OrderId oid, Side side,
     }
     Message f = {0};
     f.type = MSG_FILL;
-    f.side = (uint8_t)side;
+    f.side = (char)side;
     f.id = cid;
     memcpy(f.symbol, e->syms[sym].spec.name, sizeof f.symbol);
     f.qty = t->qty;
@@ -258,14 +270,15 @@ static void on_trade(const Trade *t, void *vctx) {
     if (e->trades != NULL) {
         fprintf(e->trades, "%llu,%lld,%s,%s,%u,%s,%s,%c\n",
                 (unsigned long long)e->trade_id, (long long)now_ms(), s->spec.name, px, t->qty,
-                e->accounts[t->buyer].name, e->accounts[t->seller].name, (char)t->aggressor);
+                e->accounts[t->buy_owner].name, e->accounts[t->sell_owner].name, (char)t->aggressor);
         fflush(e->trades); /* flushed as it happens (C5) */
     }
     LOG(e, "TRADE #%llu %s %u @ %s buyer=%s seller=%s\n", (unsigned long long)e->trade_id,
-        s->spec.name, t->qty, px, e->accounts[t->buyer].name, e->accounts[t->seller].name);
+        s->spec.name, t->qty, px, e->accounts[t->buy_owner].name, e->accounts[t->sell_owner].name);
 
-    settle(e, c->sym, (int)t->buyer, t->buy_id, SIDE_BUY, t, t->buy_left);
-    settle(e, c->sym, (int)t->seller, t->sell_id, SIDE_SELL, t, t->sell_left);
+    settle(e, c->sym, t->buy_owner, t->buy_id, SIDE_BUY, t);
+    settle(e, c->sym, t->sell_owner, t->sell_id, SIDE_SELL, t);
+    c->filled += t->qty;
 
     s->last = t->price;
     if (s->ntrades == 0 || t->price > s->high) s->high = t->price;
@@ -275,7 +288,7 @@ static void on_trade(const Trade *t, void *vctx) {
 
     Message tm = {0};
     tm.type = MSG_TRADE;
-    tm.side = (uint8_t)t->aggressor;
+    tm.side = (char)t->aggressor;
     memcpy(tm.symbol, s->spec.name, sizeof tm.symbol);
     tm.qty = t->qty;
     tm.price = t->price;
@@ -360,6 +373,33 @@ static RejectReason risk_check(const Engine *e, const Account *a, int sym, const
     return REJ_NONE;
 }
 
+/* Field checks of rule 3: side 'B'/'S', qty and price above 0, and no
+ * flag bit other than ORDER_IOC. */
+static bool order_fields_valid(const Message *m) {
+    return (m->side == SIDE_BUY || m->side == SIDE_SELL) && m->qty > 0 && m->price > 0 &&
+           (m->flags & ~ORDER_IOC) == 0;
+}
+
+/* X6 self-trade prevention ("cancel newest"). The best price at which this
+ * trader rests on the OTHER side of `sym`, if the incoming order would reach
+ * it: 0 if it cannot self-trade. A buy at 100.05 against our own sell at
+ * 100.03 returns 100.03. */
+static Price own_cross_price(const Account *a, int sym, Side side, Price limit) {
+    Price best = 0;
+    for (size_t i = 0; i < a->nlive; i++) {
+        const LiveOrder *lo = &a->live[i];
+        if (lo->sym != sym || lo->side == side) {
+            continue;
+        }
+        bool reaches = side == SIDE_BUY ? lo->price <= limit : lo->price >= limit;
+        bool better = best == 0 || (side == SIDE_BUY ? lo->price < best : lo->price > best);
+        if (reaches && better) {
+            best = lo->price;
+        }
+    }
+    return best;
+}
+
 /* Rules 2 and 3. */
 static void handle_new_order(Engine *e, uint32_t conn, const Message *m) {
     int trader = e->conns[conn].trader;
@@ -369,14 +409,7 @@ static void handle_new_order(Engine *e, uint32_t conn, const Message *m) {
     }
     Account *a = &e->accounts[trader];
 
-    Order o;
-    memset(&o, 0, sizeof o);
-    o.trader = (uint32_t)trader;
-    o.side = (Side)m->side;
-    o.price = m->price;
-    o.qty = m->qty;
-    o.flags = m->flags;
-    if (book_validate(&o) != REJ_NONE) {
+    if (!order_fields_valid(m)) {
         reject(e, conn, m, REJ_INVALID);
         return;
     }
@@ -395,15 +428,40 @@ static void handle_new_order(Engine *e, uint32_t conn, const Message *m) {
         return;
     }
 
+    Order o;
+    memset(&o, 0, sizeof o);
     o.id = ++e->next_oid;
-    LiveOrder lo = {m->id, o.id, sym, o.side, o.qty};
+    o.owner = trader;
+    o.side = (Side)m->side;
+    o.price = m->price;
+    o.qty = m->qty;
+    o.flags = m->flags;
+
+    /* X6: if the order would reach one of our own resting orders, let it
+     * trade only against prices strictly better than that order, then
+     * cancel the rest (IOC). The resting order stays. */
+    bool self_trade = false;
+    if (e->cfg.self_trade_prevention) {
+        Price own = own_cross_price(a, sym, o.side, o.price);
+        if (own != 0) {
+            self_trade = true;
+            o.flags |= ORDER_IOC;
+            if (o.side == SIDE_BUY) {
+                o.price = own - 1; /* stop one tick before our own ask */
+            } else {
+                o.price = own + 1; /* stop one tick after our own bid */
+            }
+        }
+    }
+
+    LiveOrder lo = {m->id, o.id, sym, o.side, m->price, o.qty};
     if (live_add(a, lo) != 0) {
         reject(e, conn, m, REJ_INVALID); /* out of memory */
         return;
     }
     LOG(e, "[conn %u] %s %s %s id=%u %u @ %u.%02u%s\n", conn, a->name,
         o.side == SIDE_BUY ? "BUY" : "SELL", m->symbol, m->id, m->qty,
-        m->price / 100, m->price % 100, (o.flags & ORDER_IOC) ? " IOC" : "");
+        m->price / 100, m->price % 100, (m->flags & ORDER_IOC) ? " IOC" : "");
 
     /* ACK echoes side, id, symbol, qty, price. Sent before the first FILL. */
     Message ack = {0};
@@ -417,31 +475,37 @@ static void handle_new_order(Engine *e, uint32_t conn, const Message *m) {
     e->ack_conn = conn;
     e->ack_pending = true;
 
-    TradeCtx tc = {e, sym};
-    SubmitResult res;
-    RejectReason why = book_submit(&e->syms[sym].book, &o, on_trade, &tc, &res);
-    if (why != REJ_NONE) { /* only out-of-memory can get here */
+    TradeCtx tc = {e, sym, 0};
+    Qty rested = 0;
+    BookStatus st = BOOK_OK;
+    if (o.price > 0) { /* a self-trade cut can leave nothing to trade at */
+        st = book_submit(e->syms[sym].book, &o, on_trade, &tc, &rested);
+    }
+    if (st != BOOK_OK && tc.filled == 0) { /* out of memory before any trade */
         e->ack_pending = false;
         live_remove(a, live_find_oid(a, o.id));
-        reject(e, conn, m, why);
+        reject(e, conn, m, REJ_INVALID);
         return;
     }
     flush_ack(e); /* no trade happened: ACK now */
 
     /* IOC (or self-trade-prevented) remainder: CANCELLED, also if nothing filled. */
-    if (!res.rested && res.remaining > 0) {
+    Qty remaining = o.qty - tc.filled - rested;
+    if (remaining > 0) {
         int i = live_find_oid(a, o.id);
-        if (i >= 0) {
-            live_remove(a, i);
+        if (i >= 0 && rested == 0) {
+            live_remove(a, i); /* nothing rests: the order is finished */
+        } else if (i >= 0) {
+            a->live[i].open = rested;
         }
         Message x = {0};
         x.type = MSG_CANCELLED;
         x.id = m->id;
         memcpy(x.symbol, m->symbol, sizeof x.symbol);
-        x.qty = res.remaining;
+        x.qty = remaining;
         reply(e, conn, &x);
-        LOG(e, "[conn %u] id=%u remainder %u cancelled%s\n", conn, m->id, res.remaining,
-            res.self_trade ? " (self-trade prevention)" : "");
+        LOG(e, "[conn %u] id=%u remainder %u cancelled%s\n", conn, m->id, remaining,
+            self_trade ? " (self-trade prevention)" : "");
     }
     publish_quote(e, sym); /* even if the top of the book did not change */
 }
@@ -456,7 +520,7 @@ static void handle_cancel(Engine *e, uint32_t conn, const Message *m) {
     Account *a = &e->accounts[trader];
     int i = live_find_client(a, m->id);
     Qty open = 0;
-    if (i < 0 || !book_cancel(&e->syms[a->live[i].sym].book, a->live[i].oid, &open)) {
+    if (i < 0 || book_cancel(e->syms[a->live[i].sym].book, a->live[i].oid, &open) != BOOK_OK) {
         reject(e, conn, m, REJ_NOT_FOUND);
         return;
     }
@@ -488,7 +552,7 @@ static void handle_disconnect(Engine *e, uint32_t conn) {
         bool lost[MAX_SYMBOLS] = {false};
         size_t n = a->nlive;
         for (size_t i = 0; i < a->nlive; i++) {
-            book_cancel(&e->syms[a->live[i].sym].book, a->live[i].oid, NULL);
+            (void)book_cancel(e->syms[a->live[i].sym].book, a->live[i].oid, NULL);
             lost[a->live[i].sym] = true;
         }
         a->nlive = 0;

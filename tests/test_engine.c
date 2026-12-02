@@ -607,7 +607,7 @@ static void test_many_live_orders(void) {
     CHECK_EQ(engine_account(e, "ana")->nlive, 150);
     ev_disconnect(e, 0);
     CHECK_EQ(engine_account(e, "ana")->nlive, 0);
-    CHECK_EQ(book_count(&e->syms[0].book, SIDE_BUY), 0);
+    CHECK_EQ(book_order_count(e->syms[0].book), 0);
     stop(e);
 }
 

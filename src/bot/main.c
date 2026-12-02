@@ -26,8 +26,9 @@
 #include <unistd.h>
 
 #include "bot.h"
-#include "money.h"
-#include "net.h"
+#include "exchange/money.h"
+#include "exchange/net.h"
+#include "exchange/udp.h"
 
 static atomic_int g_stop = 0;
 
@@ -78,7 +79,7 @@ static void enable_keepalive(int fd) {
 
 /* BotSendFn: the core sends through the TCP socket. */
 static int tcp_send(const Message *m, void *ctx) {
-    return send_msg(*(int *)ctx, m);
+    return send_msg(*(int *)ctx, m) == 0 ? 1 : -1; /* send_msg: 0 = sent */
 }
 
 typedef struct {
@@ -174,7 +175,7 @@ static int do_login(int fd, const char *name) {
     Message m = {0};
     m.type = MSG_LOGIN;
     snprintf(m.symbol, sizeof m.symbol, "%s", name);
-    if (send_msg(fd, &m) != 1) {
+    if (send_msg(fd, &m) != 0) {
         return -1;
     }
     Message r;
