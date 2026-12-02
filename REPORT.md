@@ -148,10 +148,19 @@ about:
 It has no kill switch.
 
 ## 6. Contributions — TO BE WRITTEN BY THE GROUP
+**Ram:** I wrote an end-to-end test in `tests/e2e.sh` (block 5c, branch
+`ram/test-launcher-missing-bot`) for the launcher (`src/launch/main.c`). The test
+runs the launcher with `--bot` pointing at a file that does not exist and checks
+four things: the launcher exits with status 1, the error message names the missing
+file, both child processes report `exit 127` (the code a child uses when `execv`
+fails), and no child reports `exit 0`. I used Claude to help write the test (see
+AI log row 25), checked that it passes under ASan and TSan, and checked that it
+fails when pointed at a real bot. I can explain why the children exit with 127
+and why the launcher exits with 1.
 
 Must agree with the Git history. Note: until now all commits were made by one
 member; the others should own and commit their parts (branches + reviewed
-pull requests, handout section 10).
+pull requests, handout section 10). 
 
 ## 7. AI usage log
 
@@ -185,3 +194,4 @@ Rows below: who, tool, what was asked, what was kept, how it was checked.
 | 22 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | Apply session 27 to the bot: its own trade ledger consistent with the exchange's, adapt to unpublished limits (pause a side after RISK_LIMIT / PRICE_BAND, doubling), optional --max-traded, rejects by reason in the summary | `src/bot/bot.c`, `bot.h`, `main.c`, `strategies.c` (`on_reject`, `mm_reject`, `may_trade`), 3 tests in `tests/test_bot.c`, ledger checks in `tests/e2e.sh` | all tests under ASan + TSan |
 | 23 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | Stretch X3 (session 20): launcher that forks/execs N bots and collects their P&L through pipes | `src/launch/main.c`, `CMakeLists.txt`, `tests/e2e.sh` | e2e: 4 children exit 0 and match eod.csv; ASan + TSan |
 | 24 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | STUDY.md: owners for the new code, and Q&A answers for the three defense topics from session 27 (concurrency, protocol/framing, TCP/UDP) in the course's terms | `STUDY.md` | checked against the code and the session notes |
+| 25 | 2026-12-02 | Ram | Claude (Sonnet 5.5) | Write a test in `tests/e2e.sh` that runs the launcher on a bot that doesn't exist and checks it fails properly | `tests/e2e.sh` block 5c: exit status 1, error names the missing file, both children `exit 127`, none `exit 0` | `ctest` under ASan and TSan (e2e passes); mutation run pointing the test at a real bot made it fail |
