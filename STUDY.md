@@ -298,6 +298,12 @@ website and compare our row's position and cash with what the bot printed. They 
 **`src/bot/main.c`**
 - `parse_options`: every parameter comes from the command line (S5), never from constants.
 - **Connect with retry:** between practice sessions the exchange refuses connections, so it retries every 3 s until the session opens.
+- `enable_keepalive`: **TCP keepalive**, so the operating system probes an idle connection
+  (10 s idle, 3 probes 5 s apart).
+  - Why: in a practice session the exchange shut down, but the "connection closed" signal never
+    reached us over a phone hotspot. The bot waited forever and never printed its summary.
+  - With keepalive, a dead exchange is noticed within about 25 s and the bot ends normally.
+- A **4 MB UDP receive buffer**: market data arrives in bursts, and a small buffer drops datagrams.
 - `do_login`: send LOGIN, wait for the ACK. A REJECT (name taken or invalid) exits.
 - **SUBSCRIBE:** at start, every 5 s until data arrives, then **every 30 s**.
   - The professor asks for this.

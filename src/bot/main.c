@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -39,6 +41,39 @@ static int64_t mono_ms(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+/* If the exchange disappears without its "connection closed" reaching us
+ * (seen in a practice session over a phone hotspot), recv() would wait
+ * forever and the bot would never print its summary. TCP keepalive makes
+ * the operating system probe an idle connection: after 10 s of silence,
+ * 3 probes 5 s apart. A dead exchange answers with a reset or not at all,
+ * recv() then fails, and the bot ends normally. A live exchange just
+ * answers the probes. */
+static void enable_keepalive(int fd) {
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one) != 0) {
+        perror("SO_KEEPALIVE");
+        return;
+    }
+    int idle = 10, intvl = 5, cnt = 3;
+#if defined(TCP_KEEPALIVE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof idle); /* macOS */
+#elif defined(TCP_KEEPIDLE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);  /* Linux */
+#else
+    (void)idle;
+#endif
+#ifdef TCP_KEEPINTVL
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#else
+    (void)intvl;
+#endif
+#ifdef TCP_KEEPCNT
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#else
+    (void)cnt;
+#endif
 }
 
 /* BotSendFn: the core sends through the TCP socket. */
@@ -204,11 +239,19 @@ int main(int argc, char **argv) {
     if (fd < 0) {
         return 1;
     }
+    enable_keepalive(fd);
     if (do_login(fd, o.name) != 0) {
         close(fd);
         return 1;
     }
     int ufd = udp_bind(0);
+    if (ufd >= 0) {
+        /* Market data comes in bursts (every trade and quote of every bot).
+         * A bigger receive buffer loses fewer datagrams while we are busy.
+         * Best effort: the default still works if the OS refuses. */
+        int rcvbuf = 4 * 1024 * 1024;
+        (void)setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    }
     NetAddr md;
     if (ufd < 0 || udp_resolve(o.host, o.md_port, &md) != 0) {
         close(fd);
