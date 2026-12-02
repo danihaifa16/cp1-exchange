@@ -13,7 +13,8 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#include "protocol.h"
+#include "exchange/common.h"
+#include "exchange/protocol.h"
 
 #define BOT_MAX_SYMBOLS 16
 #define BOT_MAX_ORDERS 256
@@ -62,7 +63,7 @@ typedef struct {
     void (*on_fill)(Bot *bot, int sym, const Message *fill);
 } Strategy;
 
-/* How the core sends a message (returns 1 on success, like send_msg). */
+/* How the core sends a message: returns 1 on success, -1 on failure. */
 typedef int (*BotSendFn)(const Message *msg, void *ctx);
 
 struct Bot {

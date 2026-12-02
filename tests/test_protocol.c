@@ -1,159 +1,125 @@
-/* Tests for protocol.c against the handout's section 5 layout. */
+/* test_protocol.c — public tests for msg_encode / msg_decode.
+ * If these pass, your bot can talk to every other group's exchange. */
+#include "cp1_test.h"
+#include "exchange/protocol.h"
+
 #include <string.h>
 
-#include "protocol.h"
-#include "test.h"
-
-/* put_u32 writes the most significant byte first, get_u32 reads it back. */
-static void test_u32_big_endian(void) {
-    uint8_t b[4];
-    put_u32(b, 0x11223344u);
-    CHECK_EQ(b[0], 0x11);
-    CHECK_EQ(b[1], 0x22);
-    CHECK_EQ(b[2], 0x33);
-    CHECK_EQ(b[3], 0x44);
-    CHECK(get_u32(b) == 0x11223344u);
-    put_u32(b, 0xFFFFFFFFu); /* bytes >= 0x80 must not be sign-extended */
-    CHECK(get_u32(b) == 0xFFFFFFFFu);
-}
-
-/* The handout pitfall: 10001 memcpy'd on a little-endian Mac reads as 287768576. */
-static void test_handout_pitfall_value(void) {
-    uint8_t b[4];
-    put_u32(b, 10001);
-    const uint8_t want[4] = {0x00, 0x00, 0x27, 0x11};
-    CHECK(memcmp(b, want, 4) == 0);
-    uint32_t wrong;
-    memcpy(&wrong, b, 4); /* what you get WITHOUT shifts on a Mac */
-    CHECK(wrong == 287768576u);
-}
-
-/* NEW_ORDER BUY 180 ACME @ 100.03 IOC, id 7: every byte checked. */
-static void test_exact_layout_new_order(void) {
-    Message m = {0};
-    m.type = MSG_NEW_ORDER;
-    m.side = SIDE_BUY;
+static void test_new_order_exact_bytes(void)
+{
+    Message m;
+    memset(&m, 0, sizeof m);
+    m.type  = MSG_NEW_ORDER;
+    m.side  = SIDE_BUY;
     m.flags = ORDER_IOC;
-    m.reserved = 0x77; /* must NOT reach the wire */
-    m.id = 7;
+    m.id    = 0x01020304;
     strcpy(m.symbol, "ACME");
-    m.qty = 180;
-    m.price = 10003;
-    uint8_t out[MSG_SIZE];
-    msg_encode(&m, out);
-    const uint8_t want[MSG_SIZE] = {
-        'N', 'B', 0x01, 0x00,           /* type side flags reserved */
-        0, 0, 0, 7,                     /* id */
-        'A', 'C', 'M', 'E', 0, 0, 0, 0, /* symbol */
-        0, 0, 0, 180,                   /* qty */
-        0, 0, 0x27, 0x13,               /* price 10003 */
-        0, 0, 0, 0,                     /* qty2 */
-        0, 0, 0, 0,                     /* price2 */
+    m.qty   = 100;
+    m.price = 15025; /* $150.25 = 0x00003AB1 */
+
+    const uint8_t expected[MSG_SIZE] = {
+        'N', 'B', 0x01, 0x00,                    /* type, side, flags, reserved */
+        0x01, 0x02, 0x03, 0x04,                  /* id, big-endian */
+        'A', 'C', 'M', 'E', 0, 0, 0, 0,          /* symbol, NUL-padded */
+        0x00, 0x00, 0x00, 0x64,                  /* qty = 100 */
+        0x00, 0x00, 0x3A, 0xB1,                  /* price = 15025 */
+        0, 0, 0, 0, 0, 0, 0, 0,                  /* qty2, price2 */
     };
-    CHECK(memcmp(out, want, MSG_SIZE) == 0);
-}
-
-/* QUOTE uses all four numeric fields. */
-static void test_exact_layout_quote(void) {
-    Message m = {0};
-    m.type = MSG_QUOTE;
-    m.id = 0x01020304;
-    strcpy(m.symbol, "IBEX");
-    m.qty = 300;
-    m.price = 9999;
-    m.qty2 = 100;
-    m.price2 = 10001;
     uint8_t out[MSG_SIZE];
-    msg_encode(&m, out);
-    CHECK_EQ(out[0], 'Q');
-    CHECK_EQ(out[1], 0);
-    CHECK(get_u32(out + 4) == 0x01020304u);
-    CHECK_EQ(out[4], 1);
-    CHECK(get_u32(out + 16) == 300);
-    CHECK(get_u32(out + 20) == 9999);
-    CHECK(get_u32(out + 24) == 100);
-    CHECK(get_u32(out + 28) == 10001);
+    memset(out, 0xEE, sizeof out); /* garbage: encode must overwrite every byte */
+    CHECK(msg_encode(&m, out) == 0);
+    CHECK(memcmp(out, expected, MSG_SIZE) == 0);
 }
 
-/* decode(encode(m)) == m for every message type. */
-static void test_round_trip_all_types(void) {
-    const uint8_t types[] = {'L', 'N', 'C', 'A', 'R', 'F', 'X', 'S', 'T', 'Q'};
-    for (size_t i = 0; i < sizeof types; i++) {
-        Message m = {0}, back;
-        m.type = types[i];
-        m.side = SIDE_SELL;
-        m.flags = REJ_PRICE_BAND;
-        m.id = 4000000000u;
-        strcpy(m.symbol, "ab12");
-        m.qty = 1u + (uint32_t)i;
-        m.price = 2u + (uint32_t)i;
-        m.qty2 = 3u + (uint32_t)i;
-        m.price2 = 4000000001u;
+static void test_quote_uses_second_pair(void)
+{
+    Message m;
+    memset(&m, 0, sizeof m);
+    m.type   = MSG_QUOTE;
+    m.id     = 7;
+    strcpy(m.symbol, "IBEX35");
+    m.qty    = 300;   /* bid size */
+    m.price  = 9950;  /* bid */
+    m.qty2   = 0x0A0B0C0D;
+    m.price2 = 10050; /* ask */
+
+    uint8_t out[MSG_SIZE];
+    CHECK(msg_encode(&m, out) == 0);
+    CHECK(out[0] == 'Q');
+    CHECK(out[24] == 0x0A && out[25] == 0x0B && out[26] == 0x0C && out[27] == 0x0D);
+    CHECK(out[28] == 0x00 && out[29] == 0x00 && out[30] == 0x27 && out[31] == 0x42);
+}
+
+static void test_round_trip_every_type(void)
+{
+    const MsgType types[] = {MSG_LOGIN, MSG_NEW_ORDER, MSG_CANCEL, MSG_ACK, MSG_REJECT,
+                             MSG_FILL, MSG_CANCELLED, MSG_SUBSCRIBE, MSG_TRADE, MSG_QUOTE};
+    for (size_t i = 0; i < sizeof types / sizeof types[0]; i++) {
+        Message in;
+        memset(&in, 0, sizeof in);
+        in.type   = types[i];
+        in.side   = SIDE_SELL;
+        in.flags  = REJ_PRICE_BAND;
+        in.id     = 4000000000u; /* does not fit in a signed int */
+        strcpy(in.symbol, "XYZ");
+        in.qty    = 1;
+        in.price  = 2;
+        in.qty2   = 3;
+        in.price2 = 0xFFFFFFFFu;
+
         uint8_t wire[MSG_SIZE];
-        msg_encode(&m, wire);
-        CHECK_EQ(msg_decode(wire, &back), 0);
-        CHECK_EQ(back.type, m.type);
-        CHECK_EQ(back.side, m.side);
-        CHECK_EQ(back.flags, m.flags);
-        CHECK_EQ(back.reserved, 0);
-        CHECK(back.id == m.id);
-        CHECK(strcmp(back.symbol, "ab12") == 0);
-        CHECK(back.qty == m.qty);
-        CHECK(back.price == m.price);
-        CHECK(back.qty2 == m.qty2);
-        CHECK(back.price2 == m.price2);
+        Message out;
+        memset(&out, 0x55, sizeof out);
+        CHECK(msg_encode(&in, wire) == 0);
+        CHECK(msg_decode(wire, &out) == 0);
+        CHECK(out.type == in.type);
+        CHECK(out.side == in.side && out.flags == in.flags);
+        CHECK(out.id == in.id);
+        CHECK(strcmp(out.symbol, "XYZ") == 0);
+        CHECK(out.qty == 1 && out.price == 2 && out.qty2 == 3 && out.price2 == 0xFFFFFFFFu);
     }
 }
 
-/* An 8-character symbol uses all 8 bytes with no terminator on the wire. */
-static void test_full_width_symbol(void) {
-    Message m = {0}, back;
-    m.type = MSG_LOGIN;
-    strcpy(m.symbol, "ABCDEFGH");
-    uint8_t wire[MSG_SIZE];
-    msg_encode(&m, wire);
-    CHECK(memcmp(wire + OFF_SYMBOL, "ABCDEFGH", 8) == 0);
-    CHECK_EQ(wire[OFF_QTY], 0); /* did not spill into qty */
-    msg_decode(wire, &back);
-    CHECK(strcmp(back.symbol, "ABCDEFGH") == 0);
+static void test_full_length_symbol(void)
+{
+    uint8_t wire[MSG_SIZE] = {'T', 'S', 0, 0, 0, 0, 0, 1, 'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
+    Message m;
+    memset(&m, 'Z', sizeof m); /* no lucky NUL left over */
+    CHECK(msg_decode(wire, &m) == 0);
+    CHECK(strcmp(m.symbol, "ABCDEFGH") == 0);
+    CHECK(m.id == 1);
+
+    uint8_t again[MSG_SIZE];
+    CHECK(msg_encode(&m, again) == 0);
+    CHECK(memcmp(again, wire, MSG_SIZE) == 0);
 }
 
-/* Junk after the '\0' in the struct must not leak onto the wire. */
-static void test_symbol_zero_padding(void) {
+static void test_rejects_bad_input(void)
+{
     Message m;
-    memset(&m, 0x5A, sizeof m);
-    m.type = MSG_LOGIN;
-    strcpy(m.symbol, "AB");
+    memset(&m, 0, sizeof m);
     uint8_t wire[MSG_SIZE];
-    msg_encode(&m, wire);
-    for (int i = 2; i < SYMBOL_LEN; i++) {
-        CHECK_EQ(wire[OFF_SYMBOL + i], 0);
-    }
-    CHECK_EQ(wire[OFF_RESERVED], 0);
-}
 
-/* Unknown letters are reported, lower-case letters are not types. */
-static void test_unknown_type(void) {
-    uint8_t wire[MSG_SIZE] = {0};
-    Message m;
-    CHECK_EQ(msg_decode(wire, &m), -1); /* type 0 */
-    wire[0] = 'n';
-    CHECK_EQ(msg_decode(wire, &m), -1);
+    m.type = (MsgType)'?';
+    CHECK(msg_encode(&m, wire) == -1);
+
+    m.type = MSG_NEW_ORDER;
+    memset(m.symbol, 'A', sizeof m.symbol); /* 9 chars, no terminator */
+    CHECK(msg_encode(&m, wire) == -1);
+
+    memset(wire, 0, sizeof wire);
     wire[0] = 'Z';
-    CHECK_EQ(msg_decode(wire, &m), -1);
-    CHECK_EQ(m.type, 'Z');
-    CHECK(strcmp(msg_type_name('Z'), "?") == 0);
-    CHECK(strcmp(msg_type_name('X'), "CANCELLED") == 0);
+    CHECK(msg_decode(wire, &m) == -1);
+    wire[0] = 0;
+    CHECK(msg_decode(wire, &m) == -1);
 }
 
-int main(void) {
-    RUN(test_u32_big_endian);
-    RUN(test_handout_pitfall_value);
-    RUN(test_exact_layout_new_order);
-    RUN(test_exact_layout_quote);
-    RUN(test_round_trip_all_types);
-    RUN(test_full_width_symbol);
-    RUN(test_symbol_zero_padding);
-    RUN(test_unknown_type);
-    return TEST_SUMMARY();
+int main(void)
+{
+    test_new_order_exact_bytes();
+    test_quote_uses_second_pair();
+    test_round_trip_every_type();
+    test_full_length_symbol();
+    test_rejects_bad_input();
+    return CP1_TEST_REPORT();
 }

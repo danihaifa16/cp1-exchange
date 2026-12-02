@@ -1,9 +1,11 @@
-# Group project report — Stock exchange and trading bot (DRAFT)
+# Project Report — Group DLMRP
+
+**Members:** Daniel (danihaifa16) · Leonard (GitHub username) · Manuel (GitHub username) · Ram (GitHub username) · Pablo (PabloYacobi)
+**Final tag:** `final` · **Stretch goals done:** X6
 
 > **Draft.** Sections 1–4 describe the code as it is. Every member should
 > read and rewrite them in the group's own words. Sections 5 and 6 must be
-> written by the group. When the starter repo arrives, move this text into
-> the official `REPORT.md` template.
+> written by the group. Fill in the GitHub usernames above.
 
 ## 1. Architecture
 
@@ -41,9 +43,9 @@ locks, and replies for one order can't interleave or arrive out of order
 
 | Memory | Allocated by | Freed by |
 |--------|--------------|----------|
-| `OrderNode` (one resting order) | `book_submit` (before matching, so OOM leaves the book unchanged) | `book_submit` when filled, `book_cancel`, `book_cancel_trader`, `book_destroy` |
+| `OrderNode` (one resting order) | `book_submit` (before matching, so OOM leaves the book unchanged) | `book_submit` when filled, `book_cancel`, `book_destroy` |
 | `Account.live` (dynamic array, `realloc` ×2) | `live_add` in the engine | `engine_destroy` |
-| Queue storage | `queue_init` | `queue_destroy` |
+| The `Queue` and its storage | `queue_create` | `queue_destroy` |
 | `ReaderArg` for a new client thread | main (`add_client`) | the client thread, first thing |
 | Client sockets | `accept` (main) | the engine thread, after it has handled `EV_DISCONNECT` and joined the client thread |
 
@@ -101,7 +103,7 @@ locks, and replies for one order can't interleave or arrive out of order
 | S3 | Done | `--max-order-qty`, `--max-pos` (with open orders), 10 % band from last trade or reference |
 | S4 | Done | per-symbol summary on shutdown, `eod.csv` with the six columns |
 | S5 | Done | market maker with skew and position limit, parameters from the command line |
-| X6 | Done | `--self-trade-prevention`; report must explain *why* exchanges prevent self-trades |
+| X6 | Done | `--self-trade-prevention`, in the engine (`own_cross_price` in `engine.c`): the order trades only against better prices than the trader's own resting order, the rest is CANCELLED. Report must explain *why* exchanges prevent self-trades |
 
 Known limitations: see `ASSUMPTIONS.md` section 2 (e.g. a bot that stops reading can stall the engine's blocking `send`).
 
@@ -113,7 +115,7 @@ Known limitations: see `ASSUMPTIONS.md` section 2 (e.g. a bot that stops reading
 |------|---------------------|
 | `test_protocol` | byte order (the handout's 10001 → 287768576 pitfall), every byte of NEW_ORDER and QUOTE, 8-char symbols, padding junk leaking onto the wire |
 | `test_queue` | lost/duplicated/reordered items with 8 producers × 20 000 items, blocking when full/empty, close waking both sides |
-| `test_book` | the handout's worked example trade by trade, price-time priority, partial fills, IOC, cancel at head/middle, self-trade prevention, 20 000 random orders never leaving the book crossed |
+| `test_book`, `test_protocol`, `test_net`, `test_queue` | the official public tests from the starter repository (our earlier versions of these tests were written against our pre-template API and were replaced) |
 | `test_net` | partial reads (5 bytes at a time), clean close vs close mid-message, SIGPIPE, real TCP and UDP |
 | `test_engine` | one group per handout rule 1–6, S3 limits at exactly the boundary, the handout's eod row, 64-bit cash |
 | `test_bot` | accounting with partial fills, gap detection, market-maker skew and limit, and **4 bots wired to the real engine for 2 000 ticks: every bot's position and cash equal the exchange's** |
@@ -178,3 +180,4 @@ Rows below: who, tool, what was asked, what was kept, how it was checked.
 | 18 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | Split the code into five parts and write a study guide so each member can explain theirs | `STUDY.md` (checked against the code, function by function) | Read by each member against their own files |
 | 19 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | The bot did not notice the end of a practice session (its connection stayed open after the exchange shut down) and lost ~43 % of market data: fix both | `enable_keepalive` and a 4 MB UDP receive buffer in `src/bot/main.c` | `tools/check.sh` (ASan + TSan); 19:30 session: bot's position/cash equal to eod.csv (-19, 1893.29); re-run in the 20:00 session |
 | 20 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | 213 "not found" rejects in the 20:00 session: only replace a quote when its price is off by `--requote` ticks; rebalance STUDY.md so every file has one owner and the five parts are even | `keep_quote` in `src/bot/strategies.c`, `--requote` in `src/bot/main.c`, `test_mm_requote_threshold`; `STUDY.md` | `tools/check.sh` (ASan + TSan); 20:00 session: position/cash equal to eod.csv (-21, 1755.20); re-run in the 21:00 session |
+| 21 | 2026-12-02 | Pablo | Claude Code (Opus 5.5) | Move the project onto the official starter template so the hidden library tests compile: official headers and public tests unchanged, library adapted to the contract, X6 moved to the engine, template CMake + CI | `include/exchange/*` (official, plus our `common.h`, `udp.h`), `src/book.c`, `src/queue.c`, `src/net.c`, `src/protocol.c`, `src/exchange/engine.c`, `src/exchange/main.c`, `src/bot/main.c`, `CMakeLists.txt`, `.github/workflows/ci.yml` | README build commands: no warnings; all 8 tests (4 official + ours) pass under ASan and TSan locally and in the template's CI on Ubuntu |

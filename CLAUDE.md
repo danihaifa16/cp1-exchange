@@ -8,15 +8,16 @@ repo as `handout.txt`). Read it before changing behaviour.
 ## Status (2 Dec 2026)
 - Done and tested: C1-C5, S1-S5, X6 (self-trade prevention). See REPORT.md
   section "Requirement status".
-- The official starter repo has NOT been merged yet. Our headers in `include/`
-  mirror the handout names; `ASSUMPTIONS.md` section 1 is the merge checklist.
+- Follows the official starter template since 2 Dec: `include/exchange/*.h`
+  (types, book, protocol, net, queue, log) and `tests/test_{book,protocol,net,queue}.c`
+  are the course's, UNCHANGED (hidden tests compile against them). Ours:
+  `include/exchange/{common,udp,money}.h`. `ASSUMPTIONS.md` section 1 lists
+  what changed in the port.
 - Final deadline was 25 Nov; presentation + bot tournament Thu 3 Dec. Daniel
   should contact the instructor.
 
 ## Still to do
-1. When the repo arrives: fit to `include/exchange/*.h` (don't edit official
-   headers), add our tests to `PUBLIC_TESTS`, check `RejectReason` numbers,
-   CI green, tag `final`.
+1. Merge PR #1 and #2, then tag `final`; add fjsuarez as collaborator; link on Blackboard.
 2. Group writing: REPORT.md section 5 (business memo, real cited sources) and
    section 6 (contributions). Daniel must rewrite the draft in his own words.
 3. Teammates must commit their own parts (git history is graded per person).

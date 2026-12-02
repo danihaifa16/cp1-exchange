@@ -24,8 +24,9 @@
 #include <unistd.h>
 
 #include "engine.h"
-#include "net.h"
-#include "queue.h"
+#include "exchange/net.h"
+#include "exchange/udp.h"
+#include "exchange/queue.h"
 #include "symbols.h"
 
 #define QUEUE_CAPACITY 1024
@@ -43,7 +44,7 @@ typedef struct {
 } Client;
 
 typedef struct {
-    Queue queue;
+    Queue *queue;              /* events for the engine thread (owned) */
     Engine engine;
     int md_fd;                 /* UDP socket: read by md thread, written by engine */
     pthread_mutex_t lock;      /* protects clients[] and active */
@@ -116,7 +117,7 @@ static void *client_thread(void *arg) {
         ev.type = EV_MESSAGE;
         ev.conn = ra.conn;
         ev.bad_type = (msg_decode(wire, &ev.msg) != 0);
-        if (!queue_push(&ra.srv->queue, &ev)) {
+        if (queue_push(ra.srv->queue, &ev) != 0) {
             return NULL; /* queue closed: shutting down */
         }
     }
@@ -124,7 +125,7 @@ static void *client_thread(void *arg) {
     memset(&bye, 0, sizeof bye);
     bye.type = EV_DISCONNECT;
     bye.conn = ra.conn;
-    (void)queue_push(&ra.srv->queue, &bye);
+    (void)queue_push(ra.srv->queue, &bye);
     return NULL;
 }
 
@@ -153,7 +154,7 @@ static void release_client(Server *srv, uint32_t conn) {
 static void *engine_thread(void *arg) {
     Server *srv = arg;
     Event ev;
-    while (queue_pop(&srv->queue, &ev)) {
+    while (queue_pop(srv->queue, &ev) == 0) {
         engine_handle(&srv->engine, &ev);
         if (ev.type == EV_DISCONNECT) {
             release_client(srv, ev.conn);
@@ -177,7 +178,7 @@ static void *market_data_thread(void *arg) {
         if (udp_recv_msg(srv->md_fd, &ev.msg, &ev.from, MSG_DONTWAIT) != 1) {
             continue; /* wrong size or nothing there: ignore */
         }
-        if (ev.msg.type == MSG_SUBSCRIBE && !queue_push(&srv->queue, &ev)) {
+        if (ev.msg.type == MSG_SUBSCRIBE && queue_push(srv->queue, &ev) != 0) {
             break;
         }
     }
@@ -208,7 +209,7 @@ static bool add_client(Server *srv, int fd) {
     memset(&hello, 0, sizeof hello);
     hello.type = EV_CONNECT;
     hello.conn = (uint32_t)slot;
-    (void)queue_push(&srv->queue, &hello);
+    (void)queue_push(srv->queue, &hello);
 
     ReaderArg *ra = malloc(sizeof *ra);
     if (ra != NULL) {
@@ -234,7 +235,7 @@ static bool add_client(Server *srv, int fd) {
     memset(&bye, 0, sizeof bye);
     bye.type = EV_DISCONNECT;
     bye.conn = (uint32_t)slot;
-    (void)queue_push(&srv->queue, &bye);
+    (void)queue_push(srv->queue, &bye);
     return true;
 }
 
@@ -344,7 +345,7 @@ int main(int argc, char **argv) {
         perror(opt.trades_path);
         return 1;
     }
-    int lfd = tcp_listen(opt.port);
+    int lfd = tcp_listen(opt.port, 16); /* up to 16 connections waiting in accept() */
     srv.md_fd = udp_bind(opt.md_port);
     if (lfd < 0 || srv.md_fd < 0) {
         if (lfd >= 0) close(lfd);
@@ -352,15 +353,23 @@ int main(int argc, char **argv) {
         fclose(trades);
         return 1;
     }
-    if (queue_init(&srv.queue, QUEUE_CAPACITY, sizeof(Event)) != 0) {
-        fprintf(stderr, "queue_init failed\n");
+    srv.queue = queue_create(QUEUE_CAPACITY, sizeof(Event));
+    if (srv.queue == NULL) {
+        fprintf(stderr, "queue_create failed\n");
         close(lfd);
         close(srv.md_fd);
         fclose(trades);
         return 1;
     }
     EngineIO io = {io_send, io_close, io_publish, &srv};
-    engine_init(&srv.engine, &opt.cfg, &io, trades, stdout);
+    if (engine_init(&srv.engine, &opt.cfg, &io, trades, stdout) != 0) {
+        fprintf(stderr, "engine_init: out of memory\n");
+        queue_destroy(srv.queue);
+        close(lfd);
+        close(srv.md_fd);
+        fclose(trades);
+        return 1;
+    }
     pthread_mutex_init(&srv.lock, NULL);
     pthread_cond_init(&srv.all_gone, NULL);
     for (int i = 0; i < MAX_CLIENTS; i++) {
@@ -374,7 +383,7 @@ int main(int argc, char **argv) {
     }
     if (pthread_create(&md_th, NULL, market_data_thread, &srv) != 0) {
         fprintf(stderr, "cannot start market-data thread\n");
-        queue_close(&srv.queue);
+        queue_close(srv.queue);
         pthread_join(engine_th, NULL);
         return 1;
     }
@@ -414,7 +423,7 @@ int main(int argc, char **argv) {
         pthread_cond_wait(&srv.all_gone, &srv.lock);
     }
     pthread_mutex_unlock(&srv.lock);
-    queue_close(&srv.queue);        /* 5. engine drains and stops */
+    queue_close(srv.queue);        /* 5. engine drains and stops */
     pthread_join(engine_th, NULL);
 
     /* 6. S4 end-of-day report, then free and close everything. */
@@ -430,7 +439,7 @@ int main(int argc, char **argv) {
     }
     printf("%llu trade(s) written to %s\n", (unsigned long long)srv.engine.trade_id, opt.trades_path);
     engine_destroy(&srv.engine);
-    queue_destroy(&srv.queue);
+    queue_destroy(srv.queue);
     pthread_cond_destroy(&srv.all_gone);
     pthread_mutex_destroy(&srv.lock);
     close(srv.md_fd);

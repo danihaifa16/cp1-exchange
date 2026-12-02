@@ -3,7 +3,7 @@
 
 #include <string.h>
 
-#include "money.h"
+#include "exchange/money.h"
 
 /* Print only in verbose mode. */
 #define SAY(b, ...)                     \
