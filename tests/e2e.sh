@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # End-to-end: the real exchange and real bots over TCP + UDP.
-# Usage: tests/e2e.sh EXCHANGE BOT TESTS_DIR
+# Usage: tests/e2e.sh EXCHANGE BOT TESTS_DIR LAUNCH
 set -u
-EX=$1; BOT=$2; T=$3
+EX=$1; BOT=$2; T=$3; LAUNCH=$4
 D=$(mktemp -d)
+cd "$D" || exit 1   # bots write their <name>-trades.csv ledger here
 P=$(( 20000 + RANDOM % 20000 )); MD=$((P + 1))
 fail() { echo "FAIL: $*"; echo "--- exchange.log ---"; tail -40 "$D/exchange.log"; exit 1; }
 bot() { "$BOT" --port "$P" --md-port "$MD" "$@"; }
@@ -25,6 +26,9 @@ echo "$line" | grep -Eq '^1,[0-9]{13},ACME,100\.01,40,dana,ana,B$' || fail "bad 
 grep -q "BOUGHT 40 @ 100.01" "$D/dana.log" || fail "dana saw no FILL"
 grep -q "SOLD 40 @ 100.01" "$D/ana.log" || fail "ana saw no FILL"
 grep -q "dana,ACME position=40 cash=-4000.40" "$D/dana.log" || fail "dana's final position"
+# S27: each bot keeps its own ledger, consistent with the exchange's trades.csv.
+grep -Eq '^1,[0-9]{13},ACME,B,100\.01,40,[0-9]+,40,-4000\.40$' "$D/dana-trades.csv" || fail "dana's ledger: $(cat "$D/dana-trades.csv")"
+grep -Eq '^1,[0-9]{13},ACME,S,100\.01,40,[0-9]+,-40,4000\.40$' "$D/ana-trades.csv" || fail "ana's ledger: $(cat "$D/ana-trades.csv")"
 
 # 2. Cancel-on-disconnect: a bot killed with resting orders.
 "$BOT" --port "$P" --md-port "$MD" --name cris --strategy sell --price 101.00 --qty 10 >"$D/cris.log" 2>&1 &
@@ -58,6 +62,13 @@ bot --name ibx --symbol IBEX --strategy mm --price 50.00 --duration 4 --quiet >"
 for p in "${pids[@]}"; do wait "$p" || fail "a bot exited with an error"; done
 grep -q "market data [1-9]" "$D/rnd1.log" || fail "rnd1 got no market data"
 
+# 5b. Stretch X3: the launcher forks and execs 4 bots and collects their P&L
+#     through pipes. Every child must exit 0 and report.
+"$LAUNCH" --bots 4 --port "$P" --md-port "$MD" --duration 3 --prefix ln --bot "$BOT" >"$D/launch.log" 2>&1 \
+  || fail "launch failed: $(cat "$D/launch.log")"
+[ "$(grep -cE '^ln[1-4] .* exit 0 ' "$D/launch.log")" -eq 4 ] || fail "launch: not 4 clean exits: $(cat "$D/launch.log")"
+grep -q "^total " "$D/launch.log" || fail "launch: no total line"
+
 # 6. Ctrl-C on the exchange: clean exit, end-of-day report.
 kill -INT $EXPID
 wait $EXPID; st=$?
@@ -80,6 +91,13 @@ for f in "$D"/mm*.log "$D"/rnd*.log "$D"/ibx.log "$D"/ana.log "$D"/dana.log; do
   done < <(sed -nE 's/^([^,]+),([A-Z.0-9]+) position=(-?[0-9]+) cash=(-?[0-9.]+) .*/\1 \2 \3 \4/p' "$f")
 done
 [ $checked -ge 8 ] || fail "only $checked bot/eod rows compared"
+
+# ...and the launcher's children too: its table has position and cash per bot.
+while read -r name pos cash; do
+  [ "$pos" = 0 ] && [ "$cash" = 0.00 ] && continue
+  row=$(grep "^$name,ACME," "$D/eod.csv" | cut -d, -f3,4)
+  [ "$row" = "$pos,$cash" ] || fail "launcher $name: says $pos,$cash, exchange says $row"
+done < <(awk '/^ln[1-4] / {print $1, $(NF-2), $(NF-1)}' "$D/launch.log")
 
 if grep -lE "ERROR: AddressSanitizer|WARNING: ThreadSanitizer|runtime error:" "$D"/*.log; then
   fail "sanitizer report (see files above)"

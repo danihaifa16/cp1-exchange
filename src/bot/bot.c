@@ -136,13 +136,24 @@ void bot_on_message(Bot *b, const Message *m) {
         }
         SAY(b, "ACK       id=%u\n", m->id);
         break;
-    case MSG_REJECT:
+    case MSG_REJECT: {
         b->rejects++;
+        if (m->flags < 8) {
+            b->rejects_by_reason[m->flags]++;
+        }
+        /* The order's side, if it is still ours: a refused NEW_ORDER. A
+         * refused CANCEL (NOT_FOUND) is for an order already gone. */
+        Side side = 0;
         if (i >= 0) {
+            side = b->orders[i].side;
             drop_order(b, i); /* a rejected NEW_ORDER never existed */
         }
         SAY(b, "REJECT    id=%u reason=%u\n", m->id, m->flags);
+        if (side != 0 && b->strategy != NULL && b->strategy->on_reject != NULL) {
+            b->strategy->on_reject(b, side, m->flags);
+        }
         break;
+    }
     case MSG_FILL: {
         int s = bot_sym(b, m->symbol);
         if (s < 0) {
@@ -158,6 +169,17 @@ void bot_on_message(Bot *b, const Message *m) {
             b->syms[s].cash += value;
         }
         b->fills++;
+        b->traded += m->qty;
+        if (b->ledger != NULL) {
+            /* Same idea as the exchange's trades.csv (C5): one line per fill,
+             * flushed at once, so the two ledgers can be compared line by line. */
+            char lp[24], lc[32];
+            fprintf(b->ledger, "%llu,%lld,%s,%c,%s,%u,%u,%lld,%s\n",
+                    (unsigned long long)++b->ledger_rows, (long long)now_ms(), m->symbol,
+                    m->side, format_money(m->price, lp, sizeof lp), m->qty, m->id,
+                    (long long)b->syms[s].position, format_money(b->syms[s].cash, lc, sizeof lc));
+            fflush(b->ledger);
+        }
         if (i >= 0) {
             b->orders[i].open = m->qty2;
             if (m->qty2 == 0) {
@@ -255,10 +277,33 @@ int64_t bot_pnl(const Bot *b, int sym) {
     return b->syms[sym].cash + b->syms[sym].position * (int64_t)bot_mark(b, sym);
 }
 
+int bot_set_ledger(Bot *b, FILE *f) {
+    b->ledger = f;
+    b->ledger_rows = 0;
+    if (f == NULL) {
+        return 0;
+    }
+    if (fprintf(f, "n,time_ms,symbol,side,price,qty,order_id,position,cash\n") < 0 || fflush(f) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
 void bot_report(const Bot *b, FILE *out) {
     fprintf(out, "%s: %llu fill(s), %llu reject(s), market data %llu msg(s), %llu gap(s)\n",
             b->name, (unsigned long long)b->fills, (unsigned long long)b->rejects,
             (unsigned long long)b->md_msgs, (unsigned long long)b->md_gaps);
+    if (b->rejects > 0) {
+        static const char *const names[8] = {"none", "invalid", "not logged in", "unknown symbol",
+                                             "duplicate id", "not found", "risk limit", "price band"};
+        fprintf(out, "%s: rejects by reason:", b->name);
+        for (int r = 1; r < 8; r++) {
+            if (b->rejects_by_reason[r] > 0) {
+                fprintf(out, " %s=%llu", names[r], (unsigned long long)b->rejects_by_reason[r]);
+            }
+        }
+        fprintf(out, "; %llu share(s) traded\n", (unsigned long long)b->traded);
+    }
     for (int s = 0; s < b->nsyms; s++) {
         const BotSymbol *x = &b->syms[s];
         if (x->position == 0 && x->cash == 0 && s != 0) {

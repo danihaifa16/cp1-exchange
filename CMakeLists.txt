@@ -56,6 +56,10 @@ target_link_libraries(bot_core PUBLIC exchange_core)
 add_executable(bot src/bot/main.c)
 target_link_libraries(bot PRIVATE bot_core)
 
+# Stretch X3: fork/exec N bots and collect their P&L through pipes.
+add_executable(launch src/launch/main.c)
+target_link_libraries(launch PRIVATE exchange_core)
+
 enable_testing()
 set(PUBLIC_TESTS book protocol net queue)   # add your own test files to this list
 foreach(t IN LISTS PUBLIC_TESTS)
@@ -78,5 +82,6 @@ endforeach()
 
 # End-to-end: the real exchange and real bots over TCP and UDP.
 add_test(NAME e2e COMMAND ${CMAKE_CURRENT_SOURCE_DIR}/tests/e2e.sh
-         $<TARGET_FILE:exchange> $<TARGET_FILE:bot> ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+         $<TARGET_FILE:exchange> $<TARGET_FILE:bot> ${CMAKE_CURRENT_SOURCE_DIR}/tests
+         $<TARGET_FILE:launch>)
 set_tests_properties(e2e PROPERTIES TIMEOUT 120)

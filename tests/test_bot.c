@@ -256,6 +256,93 @@ static void test_mm_waits_for_market(void) {
     CHECK_EQ(s.n, 0);
 }
 
+/* S27: the exchange's limits are not published. After a RISK_LIMIT reject
+ * the market maker pauses that side instead of re-sending every tick; the
+ * other side keeps quoting, and a fill on the paused side resets it. */
+static void test_mm_backs_off_after_risk_reject(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    p.backoff_ms = 60000;                   /* long enough not to expire during the test */
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.syms[0].bid = 9990;
+    b.syms[0].ask = 10010;
+    b.strategy->on_timer(&b);               /* bid id 1, ask id 2 */
+    CHECK_EQ(s.n, 2);
+    Message r = simple(MSG_REJECT, 1);
+    r.flags = REJ_RISK_LIMIT;
+    bot_on_message(&b, &r);                 /* the bid was refused */
+    CHECK_EQ(b.rejects_by_reason[REJ_RISK_LIMIT], 1);
+    CHECK_EQ(b.backoff[0], 60000);
+    s.n = 0;
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 0);                       /* no new bid; the ask is still resting */
+    Message again = simple(MSG_REJECT, 2);  /* now the ask is refused too */
+    again.flags = REJ_PRICE_BAND;
+    bot_on_message(&b, &again);
+    CHECK_EQ(b.backoff[1], 60000);
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 0);                       /* both sides paused */
+    Message nf = simple(MSG_REJECT, 99);    /* a NOT_FOUND for a cancel: not a limit */
+    nf.flags = REJ_NOT_FOUND;
+    bot_on_message(&b, &nf);
+    CHECK_EQ(b.backoff[0], 60000);          /* unchanged */
+    Message f = fill(7, 'B', 10, 9995, 0);  /* a fill on the buy side resets it */
+    bot_on_message(&b, &f);
+    CHECK_EQ(b.backoff[0], 0);
+}
+
+/* --max-traded: once that many shares have traded, place nothing more. */
+static void test_mm_max_traded(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    p.max_traded = 15;                      /* qty is 10 */
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.syms[0].bid = 9990;
+    b.syms[0].ask = 10010;
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 2);                       /* 0 + 10 <= 15: both sides */
+    Message f1 = fill(1, 'B', 10, 9995, 0);
+    bot_on_message(&b, &f1);
+    CHECK_EQ(b.traded, 10);
+    s.n = 0;
+    b.strategy->on_timer(&b);
+    int new_orders = 0;                     /* a CANCEL may move the ask; no NEW order */
+    for (int k = 0; k < s.n; k++) {
+        new_orders += s.m[k].type == MSG_NEW_ORDER;
+    }
+    CHECK_EQ(new_orders, 0);                /* 10 + 10 > 15: nothing new */
+}
+
+/* S27: the bot keeps its own trade ledger, one flushed line per FILL. */
+static void test_ledger(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "ana", "ACME", &p, NULL, sink_send, &s);
+    FILE *f = tmpfile();
+    CHECK(f != NULL);
+    if (f == NULL) return;
+    CHECK_EQ(bot_set_ledger(&b, f), 0);
+    Message f1 = fill(3, 'B', 40, 10001, 0);
+    Message f2 = fill(4, 'S', 15, 10003, 5);
+    bot_on_message(&b, &f1);
+    bot_on_message(&b, &f2);
+    rewind(f);
+    char line[256];
+    CHECK(fgets(line, sizeof line, f) != NULL);
+    CHECK(strcmp(line, "n,time_ms,symbol,side,price,qty,order_id,position,cash\n") == 0);
+    CHECK(fgets(line, sizeof line, f) != NULL);
+    CHECK(strstr(line, ",ACME,B,100.01,40,3,40,-4000.40\n") != NULL);
+    CHECK(strncmp(line, "1,", 2) == 0);
+    CHECK(fgets(line, sizeof line, f) != NULL);
+    CHECK(strstr(line, ",ACME,S,100.03,15,4,25,-2499.95\n") != NULL);
+    CHECK(fgets(line, sizeof line, f) == NULL);  /* exactly two fills */
+    CHECK_EQ(b.ledger_rows, 2);
+    fclose(f);
+}
+
 /* At the position limit, the side that would add to it is not quoted. */
 static void test_mm_respects_limit(void) {
     Sink s = {0};
@@ -384,6 +471,9 @@ int main(void) {
     RUN(test_mm_never_crosses);
     RUN(test_mm_waits_for_market);
     RUN(test_mm_requote_threshold);
+    RUN(test_mm_backs_off_after_risk_reject);
+    RUN(test_mm_max_traded);
+    RUN(test_ledger);
     RUN(test_mm_skews_with_inventory);
     RUN(test_mm_respects_limit);
     RUN(test_strategy_table);
