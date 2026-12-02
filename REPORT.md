@@ -1,4 +1,4 @@
-# Project Report — Group DLMRP
+# Project Report — Group yahubot
 
 **Members:** Daniel (danihaifa16) · Leonard (GitHub username) · Manuel (GitHub username) · Ram (GitHub username) · Pablo (PabloYacobi)
 **Final tag:** `final` · **Stretch goals done:** X6
