@@ -9,14 +9,14 @@ lines** (headers included, tests and docs counted separately):
 
 | Person | Part | Code | Tests they own |
 |---|---|---|---|
-| **Daniel** | Order book, orders and fills | ~600 lines | `test_book.c`, part of `test_engine.c` |
-| **Leonard** | Wire protocol, sockets, market data | ~640 lines | `test_protocol.c`, `test_net.c`, part of `test_engine.c` |
-| **Manuel** | Threads, queue, events, shutdown | ~640 lines | `test_queue.c`, `e2e.sh`, part of `test_engine.c` |
-| **Ram** | Money, symbols, login, risk, reports, strategy, build | ~600 lines + build files | `test_symbols_money.c`, `test.h`, part of `test_engine.c` |
-| **Pablo** | The bot: connection, accounting, market data | ~740 lines | `test_bot.c` |
+| **Daniel** | Order book, login, orders and fills | ~700 lines | `test_book.c`, part of `test_engine.c` |
+| **Leonard** | Wire protocol, sockets, market data | ~690 lines | `test_protocol.c`, `test_net.c`, part of `test_engine.c` |
+| **Manuel** | Threads, queue, events, shutdown | ~850 lines | `test_queue.c`, `e2e.sh`, part of `test_engine.c` |
+| **Ram** | Money, symbols, risk, reports, strategy, launcher (X3), build | ~850 lines + build files | `test_symbols_money.c`, `test.h`, the `test_mm_*` tests, part of `test_engine.c` |
+| **Pablo** | The bot: connection, accounting, ledger, market data | ~810 lines | `test_bot.c` (core tests) |
 
-Pablo's part is a little bigger, but it's the one the tournament grades, and the strategy has
-moved to Ram.
+Manuel's `main.c` and Pablo's `main.c` are long but mostly argument parsing and set-up; the
+hardest logic per line is Daniel's book and engine.
 
 ### Every file, and who owns it
 
@@ -32,7 +32,8 @@ moved to Ram.
 | `src/exchange/engine.h` | Manuel | `Event`, `EngineIO`, the `Engine`/`Account` structs |
 | `src/money.c`, `include/exchange/money.h` (ours) | Ram | |
 | `src/exchange/symbols.c`, `symbols.h` | Ram | |
-| `src/bot/strategies.c` | Ram | the market maker (moved from Pablo) |
+| `src/bot/strategies.c` | Ram | the market maker, including the back-off after rejects |
+| `src/launch/main.c` | Ram | stretch X3: fork/exec N bots, P&L through pipes |
 | `CMakeLists.txt` (the template's, plus our targets), `CMakePresets.json`, `.github/workflows/ci.yml` (official), `tools/check.sh`, `tools/leaks.sh` | Ram | how to build and test |
 | `src/bot/bot.c`, `src/bot/bot.h`, `src/bot/main.c` | Pablo | |
 | `tests/test_book.c` (official) | Daniel | |
@@ -47,19 +48,19 @@ moved to Ram.
 
 | Functions | Owner |
 |---|---|
-| `reply`, `to_trader`, `flush_ack`, `reject`, `live_find_client`, `live_find_oid`, `live_add`, `live_remove`, `open_qty`, `settle`, `on_trade` (FILL part), `handle_new_order`, `handle_cancel` | Daniel |
+| `valid_name`, `handle_login`, `reply`, `to_trader`, `flush_ack`, `reject`, `live_find_client`, `live_find_oid`, `live_add`, `live_remove`, `open_qty`, `settle`, `on_trade` (FILL part), `handle_new_order`, `handle_cancel` | Daniel |
 | `publish`, `publish_quote`, `handle_subscribe`, `on_trade` (the TRADE at the end) | Leonard |
 | `engine_handle` (the dispatcher), `handle_connect`, `handle_disconnect` | Manuel |
-| `engine_init`, `engine_destroy`, `engine_symbol_index`, `engine_account`, `valid_name`, `handle_login`, `risk_check`, `on_trade` (trades.csv lines), `engine_print_summary`, `engine_write_eod` | Ram |
+| `engine_init`, `engine_destroy`, `engine_symbol_index`, `engine_account`, `risk_check`, `on_trade` (trades.csv lines), `engine_print_summary`, `engine_write_eod` | Ram |
 
 ### `tests/test_engine.c`, test by test
 
 | Tests | Owner |
 |---|---|
-| `own_cross_price` / X6, `test_duplicate_ids`, `test_invalid_orders`, `test_unknown_symbol`, `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_self_trade_prevention`, `test_many_live_orders` | Daniel |
+| `test_login_ok_and_ack`, `test_login_rejections_close`, `test_order_before_login`, `test_account_survives_reconnect`, `own_cross_price` / X6, `test_duplicate_ids`, `test_invalid_orders`, `test_unknown_symbol`, `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_self_trade_prevention`, `test_many_live_orders` | Daniel |
 | `test_market_data_sequence` | Leonard |
 | `test_cancel_on_disconnect`, `test_bad_types` | Manuel |
-| `test_login_ok_and_ack`, `test_login_rejections_close`, `test_order_before_login`, `test_account_survives_reconnect`, `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit` | Ram |
+| `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit` | Ram |
 
 **The official template.** The project follows the course's starter repository:
 - `include/exchange/{types,book,protocol,net,queue,log}.h` are the **contract**, copied unchanged.
@@ -110,7 +111,7 @@ How to study: open your files next to this guide, read your section, then run yo
 
 ---
 
-## 2. Daniel: order book and order handling
+## 2. Daniel: order book, login and order handling
 
 **`src/book.c`**: one symbol's book, behind the official `include/exchange/book.h`.
 - `struct OrderBook` is **opaque**: its fields are defined only in `book.c`. Other files hold an
@@ -151,6 +152,12 @@ How to study: open your files next to this guide, read your section, then run yo
 | cancel | O(n) | linear search |
 
 The alternative we rejected for time: a hash map id → node for O(1) cancel (stretch X2).
+
+**Login and accounts, in `engine.c`:**
+- `handle_login`, rule 1:
+  - REJECT and close the connection if: already logged in on this connection, bad name, name already connected, or too many accounts.
+  - Otherwise create or reuse the account (**position and cash survive reconnects**) and ACK.
+  - `valid_name`: 1–8 of A–Z, a–z, 0–9, `_`, `-`, `.` (no comma, since names go into CSV files).
 
 **`src/exchange/engine.c`, the order handling:**
 - `handle_new_order`, rules 2–3:
@@ -333,7 +340,7 @@ on random ports, then checks:
 
 ---
 
-## 5. Ram: money, symbols, login, risk, reports, strategy, build
+## 5. Ram: money, symbols, risk, reports, strategy, launcher, build
 
 **`src/money.c`**
 - `parse_price("100.01") → 10001`: digit by digit, no floating point.
@@ -347,11 +354,6 @@ on random ports, then checks:
 - Names are 1–8 of A–Z, 0–9 and `.`. The reference price goes through `parse_price`.
 - `tests/symbols.txt` is our example file.
 
-**Login and accounts, in `engine.c`:**
-- `handle_login`, rule 1:
-  - REJECT and close the connection if: already logged in on this connection, bad name, name already connected, or too many accounts.
-  - Otherwise create or reuse the account (**position and cash survive reconnects**) and ACK.
-  - `valid_name`: 1–8 of A–Z, a–z, 0–9, `_`, `-`, `.` (no comma, since names go into CSV files).
 - `engine_init` sets up one book per symbol and writes the `trades.csv` header; `engine_destroy` frees the books and every account's `live` array.
 
 **`risk_check`, in `engine.c`** (S3):
@@ -374,7 +376,7 @@ on random ports, then checks:
 **Tests to show** (5 points for "your own tests"):
 - `test_symbols_money`
 - in `test_engine`: the login tests, `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit`
-- in `test_bot`: `test_mm_never_crosses`, `test_mm_waits_for_market`, `test_mm_requote_threshold`, `test_mm_respects_limit`
+- in `test_bot`: `test_mm_never_crosses`, `test_mm_waits_for_market`, `test_mm_requote_threshold`, `test_mm_respects_limit`, `test_mm_backs_off_after_risk_reject`, `test_mm_max_traded`
 - `tests/test.h` is the small `CHECK` / `RUN` test framework every test file uses.
 
 **`src/bot/strategies.c`**: strategies as tables of function pointers (`Strategy`).
@@ -387,6 +389,14 @@ on random ports, then checks:
   - `keep_quote`: at most one order per side, and it **only cancels and replaces when the price
     is off by at least `--requote` ticks** (default 2). That stays far below the 200 messages/second
     limit, and avoids most "not found" rejects: cancels that arrive after the order already filled.
+  - **Back-off after rejects** (`mm_reject`, via the `on_reject` callback). S27: the exchange's limits
+    aren't published ("the bot has to adapt at runtime").
+    - After a `RISK_LIMIT` or `PRICE_BAND` reject, that side pauses: 2 s (`--backoff-ms`), then twice
+      as long each time it happens again, up to 60 s.
+    - A fill on that side resets it.
+    - Without this, the bot would resend a refused order every 200 ms, and the professor counts rejects as waste.
+  - `may_trade`: also stops new orders once `--max-traded` shares have traded (0 = no cap). The
+    course exchange's daily cap is 10,000 (S27); in the 20:00 practice session we traded 15,191.
 - `random`, `buy`, `sell`: for local demos only. **`random` crosses the spread**, so never use it in the tournament.
 
 **Why this strategy:**
@@ -397,6 +407,23 @@ on random ports, then checks:
 - Practice results: 19:30 session, `--spread 2`, few fills: +6.59. 20:00 session, `--spread 2 --qty 20`,
   881 fills while ACME fell a dollar: −331. The 21:00 session tests `--spread 3 --skew 2 --qty 10 --requote 2`.
 - The professor's numbers from the demo run: resting earned about +1 cent per share, crossing lost about the same.
+
+**`src/launch/main.c`**, stretch **X3** (Session 20: processes, `fork`, `exec`, pipes):
+- `./build/launch --bots 4 --port 9000 --duration 20` starts 4 bots with different strategies and
+  settings, then prints a table: exit status, position, cash, P&L, and the total.
+- For each bot:
+  - `pipe` → `fork` → in the **child**: close the read end, `dup2` the write end onto stdout, `execv` the bot.
+  - The child also closes the read ends inherited from earlier children. S20: a stray copy of a
+    pipe end keeps the pipe alive.
+  - If `execv` returns, it failed: `_exit(127)`, so the child never continues as a second launcher.
+  - In the **parent**: close the write end (otherwise it would never see EOF) and keep the read end.
+- The parent reads **all** the pipes at once with `poll`. A pipe holds about 64 KB; a child whose
+  pipe is full blocks, so reading one child to the end first could hang.
+- `waitpid` on every child, so none is left a **zombie**. `WIFEXITED`/`WEXITSTATUS` or
+  `WIFSIGNALED`/`WTERMSIG` show how each one ended.
+- Ctrl-C reaches the whole process group: each bot cancels and prints its report. The launcher's
+  handler only sets a flag, so it stays alive to collect those reports.
+- `e2e.sh` runs it with 4 bots and checks every child exits 0 and matches `eod.csv`.
 
 **Build files:**
 - `CMakeLists.txt`: builds the library, the exchange and the bot, and registers every test with `ctest`.
@@ -457,6 +484,13 @@ table of function pointers, and knows nothing about how it decides.
   - A sequence number bigger than last + 1 → count the missed ones.
   - Smaller or equal → a duplicate or late datagram: ignore it.
   - QUOTE updates best bid/ask; TRADE updates the last price.
+- **Our own trade ledger** (S27: "each client must also generate a trade ledger that is consistent"
+  with the server's):
+  - `<name>-trades.csv`, or `--ledger FILE`, opened with `"w"` after login.
+  - `bot_set_ledger` writes the header. Each FILL then adds one line, flushed at once, like the
+    exchange's `trades.csv` (C5): `n,time_ms,symbol,side,price,qty,order_id,position,cash`.
+  - `e2e.sh` checks it agrees with the exchange's trade.
+- The summary also counts **rejects by reason** (risk limit, price band, not found…) and shares traded.
 - `bot_report`: `position`, `cash` in dollars with two decimals (the same units as `eod.csv`),
   `mark` (the last trade price), `pnl = cash + position × mark`.
 
@@ -470,7 +504,7 @@ If 9000/9001 are blocked, use `--port 443 --md-port 443`. Start it a few minutes
 for the session. **Never restart it mid-session**: the exchange keeps our position, but a new
 bot would count from zero and no longer match `eod.csv`.
 
-**Tests to show:** `test_bot`: partial fills, a fill after a cancel, gap detection, `test_bots_match_exchange_books`.
+**Tests to show:** `test_bot`: partial fills, a fill after a cancel, gap detection, `test_ledger`, `test_bots_match_exchange_books`.
 
 **Likely questions:**
 - *Why `poll` and not two threads?* One thread means no locks and no races on the bot's state, and it's enough for two sockets.
@@ -480,7 +514,54 @@ bot would count from zero and no longer match `eod.csv`.
 
 ---
 
-## 7. Honest limitations (say them before you're asked)
+## 7. The defense: the three topics he said he'll test (S27)
+
+"How you manage **concurrency**, how you manage the **communication** (protocol and message
+framing), and **TCP/UDP**." Everyone should be able to answer these, not just the owner of that part.
+
+**Concurrency (S18, S19, S22, S23)**
+- *What threads does the exchange have?* The accept loop (`main`), one client thread per
+  connection, one market-data thread, and one engine thread.
+- *Why only one engine thread?* Single writer: only it touches the books, accounts and sockets.
+  S19's advice is to "minimise the surface area of the memory that is shared". The only shared
+  structures are the queue and the connection slots.
+- *What protects what?*
+  - The queue's mutex protects its fields; `not_full` and `not_empty` are its condition variables.
+  - `srv->lock` protects the connection slots, and `all_gone` signals the shutdown.
+  - `g_stop` is an **atomic** (S19), set by the signal handler and read by every thread.
+- *Why heap-allocate the client thread's argument?* S22's `&cfd` bug: the next `accept` would
+  overwrite a stack variable before the thread reads it.
+- *Detach or join?* We **join** every thread (S18: no join means lost work and a leak), because C4
+  requires a clean shutdown.
+- *Deadlock?* There's only one lock per structure, and no thread holds two at once.
+- *Check-then-act (S19)?* The engine is the only thread that checks a risk limit and acts on it,
+  so no lock can be released between the check and the act.
+- *Processes vs threads?* The exchange uses threads (shared memory, cheap). The launcher (X3) uses
+  processes: a crashing bot can't take the others down (S22/S23's table).
+
+**Communication: protocol and framing (S14, S21)**
+- *How is a message framed?* Every message is exactly 32 bytes, so the length is the frame.
+  `recv_all` loops until all 32 have arrived. S21's length prefix isn't needed: a fixed size
+  can't be faked or overflow.
+- *Byte order?* Big-endian, written byte by byte with shifts (`put_u32`). `htons`/`htonl` only
+  for the socket addresses.
+- *What if the peer sends garbage?* `msg_decode` rejects an unknown type. The engine replies
+  REJECT `INVALID`, and the connection stays open.
+- *Status codes (S27):* not logged in, invalid, unknown symbol, duplicate id, not found, risk
+  limit, price band. Numbers 2, 1, 3, 4, 5, 6, 7, in the REJECT's flags byte.
+
+**TCP vs UDP (S21, S22)**
+- *Why TCP for orders?* Every byte, in order, or an error. A lost order or fill would break the accounting.
+- *Why UDP for prices?* "Late is useless": an old quote is worthless. One socket sends to every
+  subscriber, and a slow bot can't block the exchange.
+- *How do we handle UDP loss?* Sequence numbers detect it (`md_gaps`); the next QUOTE replaces
+  what was lost. We don't retransmit: S22 says that's when you should have used TCP.
+- *Why SUBSCRIBE every 30 s?* The professor asked (S27), and routers forget a silent UDP flow.
+- *What does `recv` returning 0 mean?* TCP: the peer closed. UDP (`recvfrom`): an empty datagram (S22).
+- *SIGPIPE?* Ignored in every program (S21). Writing to a gone peer returns `EPIPE` instead of
+  killing us with exit code 141.
+
+## 8. Honest limitations (say them before you're asked)
 
 - The project was first built from the handout, then moved onto the official template on 2 Dec
   (see `ASSUMPTIONS.md`). Our own earlier library tests were replaced by the official public tests.
