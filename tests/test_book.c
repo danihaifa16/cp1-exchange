@@ -1,301 +1,266 @@
-/* Tests for book.c: the handout's worked example, price-time priority,
- * partial fills, IOC, cancel, cancel-by-trader, best bid/ask, validation,
- * self-trade prevention (X6), and a random stress run for ASan. */
+/* test_book.c — public tests for the order book.
+ * The instructor's hidden tests are more of the same: pass these first. */
+#include "cp1_test.h"
+#include "exchange/book.h"
+
 #include <string.h>
 
-#include "book.h"
-#include "test.h"
-
-/* ---- helpers --------------------------------------------------------- */
+#define MAX_TRADES 64
 
 typedef struct {
-    Trade t[64];
-    int n;
-} Recorder;
+    Trade  t[MAX_TRADES];
+    size_t n;
+} TradeLog;
 
-/* TradeCallback for tests: remember every trade. */
-static void record(const Trade *t, void *ctx) {
-    Recorder *r = ctx;
-    if (r->n < 64) {
-        r->t[r->n++] = *t;
-    }
+static void record(const Trade *t, void *ctx)
+{
+    TradeLog *log = ctx;
+    if (log->n < MAX_TRADES) log->t[log->n] = *t;
+    log->n++;
 }
 
-/* Build an order. */
-static Order mk(OrderId id, uint32_t trader, Side side, Price price, Qty qty, uint8_t flags) {
-    Order o;
-    memset(&o, 0, sizeof o);
-    o.id = id;
-    o.trader = trader;
-    o.side = side;
-    o.price = price;
-    o.qty = qty;
-    o.flags = flags;
+static Order mk(OrderId id, int owner, Side side, Price price, Qty qty)
+{
+    Order o = {.id = id, .owner = owner, .side = side, .price = price, .qty = qty, .flags = 0};
     return o;
 }
 
-/* Submit, recording trades; returns the reject reason. */
-static RejectReason sub(Book *b, Order o, Recorder *r, SubmitResult *res) {
-    return book_submit(b, &o, record, r, res);
+static void test_empty_book(void)
+{
+    OrderBook *b = book_create();
+    CHECK(b != NULL);
+    if (b == NULL) return;
+    Price p = 123;
+    Qty   q = 456;
+    CHECK(book_best_bid(b, &p, &q) == 0);
+    CHECK(book_best_ask(b, &p, &q) == 0);
+    CHECK(book_order_count(b) == 0);
+    book_destroy(b);
+    book_destroy(NULL);
 }
 
-enum { ANA, BEN, CRIS, DANA, EVE };
+static void test_invalid_orders(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    Order bad_qty   = mk(1, 0, SIDE_BUY, 100, 0);
+    Order bad_price = mk(2, 0, SIDE_BUY, 0, 10);
+    Order bad_side  = mk(3, 0, (Side)'X', 100, 10);
+    Order good      = mk(4, 0, SIDE_BUY, 100, 10);
+    CHECK(book_submit(b, &bad_qty, NULL, NULL, NULL) == BOOK_INVALID);
+    CHECK(book_submit(b, &bad_price, NULL, NULL, NULL) == BOOK_INVALID);
+    CHECK(book_submit(b, &bad_side, NULL, NULL, NULL) == BOOK_INVALID);
+    CHECK(book_submit(b, NULL, NULL, NULL, NULL) == BOOK_INVALID);
+    CHECK(book_submit(NULL, &good, NULL, NULL, NULL) == BOOK_INVALID);
+    CHECK(book_order_count(b) == 0);
+    book_destroy(b);
+}
 
-/* ---- tests ----------------------------------------------------------- */
+static void test_rest_without_crossing(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    TradeLog log = {.n = 0};
+    Qty      rested = 0;
+    Order    buy    = mk(1, 0, SIDE_BUY, 1000, 100);
+    Order    sell   = mk(2, 1, SIDE_SELL, 1010, 50);
 
-/* Handout section 1 example: Dana BUY 180 @ 100.03 against the ACME book. */
-static void test_handout_worked_example(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    sub(&b, mk(1, EVE, SIDE_BUY, 9999, 300, 0), &r, NULL);
-    sub(&b, mk(2, EVE, SIDE_BUY, 9998, 500, 0), &r, NULL);
-    sub(&b, mk(3, ANA, SIDE_SELL, 10001, 100, 0), &r, NULL);  /* 09:00:01 */
-    sub(&b, mk(4, BEN, SIDE_SELL, 10001, 50, 0), &r, NULL);   /* 09:00:03 */
-    sub(&b, mk(5, CRIS, SIDE_SELL, 10003, 200, 0), &r, NULL); /* 09:00:04 */
+    CHECK(book_submit(b, &buy, record, &log, &rested) == BOOK_OK);
+    CHECK(rested == 100);
+    CHECK(book_submit(b, &sell, record, &log, &rested) == BOOK_OK);
+    CHECK(rested == 50);
+    CHECK(log.n == 0);
+
     Price p;
-    Qty q;
-    book_best_bid(&b, &p, &q);
-    CHECK_EQ(p, 9999);
-    book_best_ask(&b, &p, &q);
-    CHECK_EQ(p, 10001);
-    CHECK_EQ(q, 150);  /* 100 Ana + 50 Ben at the best level */
-
-    SubmitResult res;
-    CHECK_EQ(sub(&b, mk(6, DANA, SIDE_BUY, 10003, 180, 0), &r, &res), REJ_NONE);
-    CHECK_EQ(r.n, 3);
-    CHECK_EQ(r.t[0].seller, ANA);  CHECK_EQ(r.t[0].qty, 100); CHECK_EQ(r.t[0].price, 10001);
-    CHECK_EQ(r.t[1].seller, BEN);  CHECK_EQ(r.t[1].qty, 50);  CHECK_EQ(r.t[1].price, 10001);
-    CHECK_EQ(r.t[2].seller, CRIS); CHECK_EQ(r.t[2].qty, 30);  CHECK_EQ(r.t[2].price, 10003);
-    CHECK_EQ(r.t[2].sell_left, 170);
-    CHECK_EQ(r.t[2].buy_left, 0);
-    CHECK_EQ(r.t[0].aggressor, SIDE_BUY);
-    CHECK_EQ(res.filled, 180);
-    CHECK(!res.rested);
-    book_best_ask(&b, &p, &q);
-    CHECK_EQ(p, 10003);  /* new best ask ... */
-    CHECK_EQ(q, 170);    /* ... with Cris's remaining 170 */
-    book_best_bid(&b, &p, &q);
-    CHECK_EQ(p, 9999);   /* spread is now 0.04 */
-    book_destroy(&b);
+    Qty   q;
+    CHECK(book_best_bid(b, &p, &q) == 1 && p == 1000 && q == 100);
+    CHECK(book_best_ask(b, &p, &q) == 1 && p == 1010 && q == 50);
+    CHECK(book_order_count(b) == 2);
+    book_destroy(b);
 }
 
-/* Empty sides report false and zeros. */
-static void test_empty_book(void) {
-    Book b;
-    book_init(&b);
-    Price p = 1;
-    Qty q = 1;
-    CHECK(!book_best_bid(&b, &p, &q));
-    CHECK_EQ(p, 0);
-    CHECK_EQ(q, 0);
-    CHECK(!book_best_ask(&b, &p, &q));
-    book_destroy(&b);
-}
+static void test_full_match_at_resting_price(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    TradeLog log = {.n = 0};
+    Qty      rested = 99;
+    Order    sell   = mk(7, 1, SIDE_SELL, 1000, 50);
+    Order    buy    = mk(8, 2, SIDE_BUY, 1200, 50); /* willing to pay more */
 
-/* Bids are sorted high to low; a sell sweeps them in that order. */
-static void test_sell_sweeps_bids(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    sub(&b, mk(1, ANA, SIDE_BUY, 98, 1, 0), &r, NULL);
-    sub(&b, mk(2, ANA, SIDE_BUY, 100, 1, 0), &r, NULL);
-    sub(&b, mk(3, ANA, SIDE_BUY, 99, 1, 0), &r, NULL);
-    sub(&b, mk(4, BEN, SIDE_SELL, 97, 3, 0), &r, NULL);
-    CHECK_EQ(r.n, 3);
-    CHECK_EQ(r.t[0].price, 100);
-    CHECK_EQ(r.t[1].price, 99);
-    CHECK_EQ(r.t[2].price, 98);
-    CHECK_EQ(r.t[2].aggressor, SIDE_SELL);
-    CHECK_EQ(book_count(&b, SIDE_BUY), 0);
-    CHECK_EQ(book_count(&b, SIDE_SELL), 0);
-    book_destroy(&b);
-}
-
-/* An incoming order that does not cross rests with its remainder. */
-static void test_partial_then_rest(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    SubmitResult res;
-    sub(&b, mk(1, ANA, SIDE_SELL, 101, 2, 0), &r, NULL);
-    sub(&b, mk(2, ANA, SIDE_SELL, 103, 1, 0), &r, NULL);
-    sub(&b, mk(3, BEN, SIDE_BUY, 102, 5, 0), &r, &res);
-    CHECK_EQ(res.filled, 2);
-    CHECK_EQ(res.remaining, 3);
-    CHECK(res.rested);
-    Price p;
-    Qty q;
-    book_best_bid(&b, &p, &q);
-    CHECK_EQ(p, 102);
-    CHECK_EQ(q, 3);
-    book_best_ask(&b, &p, &q);
-    CHECK_EQ(p, 103);
-    book_destroy(&b);
-}
-
-/* The resting order is partially filled and keeps its place. */
-static void test_partial_fill_resting(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    sub(&b, mk(1, ANA, SIDE_BUY, 100, 10, 0), &r, NULL);
-    sub(&b, mk(2, BEN, SIDE_BUY, 100, 10, 0), &r, NULL);
-    sub(&b, mk(3, CRIS, SIDE_SELL, 100, 4, 0), &r, NULL);
-    sub(&b, mk(4, CRIS, SIDE_SELL, 100, 7, 0), &r, NULL);
-    CHECK_EQ(r.n, 3);
-    CHECK_EQ(r.t[0].buyer, ANA); CHECK_EQ(r.t[0].buy_left, 6);
-    CHECK_EQ(r.t[1].buyer, ANA); CHECK_EQ(r.t[1].qty, 6);   /* Ana still first */
-    CHECK_EQ(r.t[2].buyer, BEN); CHECK_EQ(r.t[2].qty, 1);
-    book_destroy(&b);
-}
-
-/* IOC fills what it can and never rests, also when nothing fills. */
-static void test_ioc(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    SubmitResult res;
-    sub(&b, mk(1, ANA, SIDE_SELL, 100, 3, 0), &r, NULL);
-    CHECK_EQ(sub(&b, mk(2, BEN, SIDE_BUY, 100, 10, ORDER_IOC), &r, &res), REJ_NONE);
-    CHECK_EQ(res.filled, 3);
-    CHECK_EQ(res.remaining, 7);
-    CHECK(!res.rested);
-    CHECK_EQ(sub(&b, mk(3, BEN, SIDE_BUY, 100, 5, ORDER_IOC), &r, &res), REJ_NONE);
-    CHECK_EQ(res.filled, 0);
-    CHECK_EQ(res.remaining, 5);
-    CHECK(!res.rested);
-    CHECK_EQ(book_count(&b, SIDE_BUY), 0);
-    book_destroy(&b);
-}
-
-/* Cancel by internal id, at the head and in the middle. */
-static void test_cancel(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    sub(&b, mk(1, ANA, SIDE_BUY, 100, 10, 0), &r, NULL);
-    sub(&b, mk(2, ANA, SIDE_BUY, 99, 5, 0), &r, NULL);
-    sub(&b, mk(3, ANA, SIDE_BUY, 98, 5, 0), &r, NULL);
-    sub(&b, mk(4, BEN, SIDE_SELL, 100, 4, 0), &r, NULL);
-    Qty open = 0;
-    CHECK(book_cancel(&b, 2, &open)); /* middle */
-    CHECK_EQ(open, 5);
-    CHECK(book_cancel(&b, 1, &open)); /* head, after a partial fill */
-    CHECK_EQ(open, 6);
-    CHECK(!book_cancel(&b, 1, &open));
-    CHECK(!book_cancel(&b, 999, NULL));
-    Price p;
-    Qty q;
-    book_best_bid(&b, &p, &q);
-    CHECK_EQ(p, 98);
-    book_destroy(&b);
-}
-
-/* Cancel-on-disconnect removes one trader's orders from both sides. */
-static void test_cancel_trader(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    sub(&b, mk(1, ANA, SIDE_BUY, 100, 1, 0), &r, NULL);
-    sub(&b, mk(2, BEN, SIDE_BUY, 100, 1, 0), &r, NULL);
-    sub(&b, mk(3, ANA, SIDE_BUY, 99, 1, 0), &r, NULL);
-    sub(&b, mk(4, ANA, SIDE_SELL, 105, 1, 0), &r, NULL);
-    sub(&b, mk(5, BEN, SIDE_SELL, 106, 1, 0), &r, NULL);
-    CHECK_EQ(book_cancel_trader(&b, ANA), 3);
-    CHECK_EQ(book_count(&b, SIDE_BUY), 1);
-    CHECK_EQ(book_count(&b, SIDE_SELL), 1);
-    CHECK_EQ(book_cancel_trader(&b, ANA), 0);
-    book_destroy(&b);
-}
-
-/* Rule 3 field checks: each gives REJ_INVALID and changes nothing. */
-static void test_validation(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    Order o = mk(1, ANA, SIDE_BUY, 100, 10, 0);
-    o.side = (Side)0;
-    CHECK_EQ(sub(&b, o, &r, NULL), REJ_INVALID);
-    o.side = (Side)'b';
-    CHECK_EQ(sub(&b, o, &r, NULL), REJ_INVALID);
-    CHECK_EQ(sub(&b, mk(1, ANA, SIDE_BUY, 100, 0, 0), &r, NULL), REJ_INVALID);
-    CHECK_EQ(sub(&b, mk(1, ANA, SIDE_BUY, 0, 10, 0), &r, NULL), REJ_INVALID);
-    CHECK_EQ(sub(&b, mk(1, ANA, SIDE_BUY, 100, 10, 0x02), &r, NULL), REJ_INVALID);
-    CHECK_EQ(book_count(&b, SIDE_BUY), 0);
-    CHECK_EQ(sub(&b, mk(1, ANA, SIDE_BUY, 100, 10, ORDER_IOC), &r, NULL), REJ_NONE);
-    book_destroy(&b);
-}
-
-/* X6: with prevention on, a trader never trades with itself; the incoming
- * remainder is cancelled. With it off (default), it does trade. */
-static void test_self_trade_prevention(void) {
-    Book b;
-    book_init(&b);
-    Recorder r = {0};
-    SubmitResult res;
-    sub(&b, mk(1, ANA, SIDE_SELL, 100, 5, 0), &r, NULL);
-    sub(&b, mk(2, ANA, SIDE_BUY, 100, 2, 0), &r, &res);
-    CHECK_EQ(r.n, 1); /* default: self-trade allowed */
-
-    book_destroy(&b);
-    book_init(&b);
-    b.self_trade_prevention = true;
-    r.n = 0;
-    sub(&b, mk(1, BEN, SIDE_SELL, 100, 2, 0), &r, NULL);
-    sub(&b, mk(2, ANA, SIDE_SELL, 100, 5, 0), &r, NULL);
-    sub(&b, mk(3, ANA, SIDE_BUY, 101, 10, 0), &r, &res);
-    CHECK_EQ(r.n, 1);              /* traded with Ben only */
-    CHECK_EQ(r.t[0].seller, BEN);
-    CHECK(res.self_trade);
-    CHECK_EQ(res.remaining, 8);
-    CHECK(!res.rested);            /* remainder cancelled, not rested */
-    CHECK_EQ(book_count(&b, SIDE_SELL), 1); /* Ana's resting sell untouched */
-    CHECK_EQ(book_count(&b, SIDE_BUY), 0);
-    book_destroy(&b);
-}
-
-/* Random activity; the book must never stay crossed; ASan checks memory. */
-static void test_stress(void) {
-    Book b;
-    book_init(&b);
-    unsigned seed = 12345;
-    long traded = 0;
-    for (int i = 1; i <= 20000; i++) {
-        seed = seed * 1103515245u + 12345u;
-        Side s = (seed >> 16) & 1 ? SIDE_BUY : SIDE_SELL;
-        Price p = 95 + (seed >> 8) % 11;
-        Qty q = 1 + (seed >> 4) % 20;
-        uint8_t f = ((seed >> 20) % 5 == 0) ? ORDER_IOC : 0;
-        SubmitResult res;
-        Order o = mk((OrderId)i, (uint32_t)(i % 10), s, p, q, f);
-        book_submit(&b, &o, NULL, NULL, &res);
-        traded += res.filled;
-        if (i % 7 == 0) {
-            book_cancel(&b, (OrderId)(i / 2), NULL);
-        }
-        Price bid, ask;
-        Qty x;
-        if (book_best_bid(&b, &bid, &x) && book_best_ask(&b, &ask, &x) && bid >= ask) {
-            CHECK(bid < ask);
-            break;
-        }
+    book_submit(b, &sell, record, &log, NULL);
+    CHECK(book_submit(b, &buy, record, &log, &rested) == BOOK_OK);
+    CHECK(rested == 0);
+    CHECK(log.n == 1);
+    if (log.n >= 1) {
+        CHECK(log.t[0].price == 1000); /* the resting price, not 1200 */
+        CHECK(log.t[0].qty == 50);
+        CHECK(log.t[0].buy_id == 8 && log.t[0].sell_id == 7);
+        CHECK(log.t[0].buy_owner == 2 && log.t[0].sell_owner == 1);
+        CHECK(log.t[0].aggressor == SIDE_BUY);
     }
-    CHECK(traded > 0);
-    book_destroy(&b);
+    CHECK(book_order_count(b) == 0);
+    CHECK(book_best_bid(b, NULL, NULL) == 0);
+    CHECK(book_best_ask(b, NULL, NULL) == 0);
+    book_destroy(b);
 }
 
-int main(void) {
-    RUN(test_handout_worked_example);
-    RUN(test_empty_book);
-    RUN(test_sell_sweeps_bids);
-    RUN(test_partial_then_rest);
-    RUN(test_partial_fill_resting);
-    RUN(test_ioc);
-    RUN(test_cancel);
-    RUN(test_cancel_trader);
-    RUN(test_validation);
-    RUN(test_self_trade_prevention);
-    RUN(test_stress);
-    return TEST_SUMMARY();
+static void test_sweep_several_levels(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    TradeLog log = {.n = 0};
+    Qty      rested = 0;
+    Order    s1 = mk(1, 1, SIDE_SELL, 1020, 30);
+    Order    s2 = mk(2, 1, SIDE_SELL, 1000, 30);
+    Order    s3 = mk(3, 1, SIDE_SELL, 1010, 30);
+    book_submit(b, &s1, record, &log, NULL);
+    book_submit(b, &s2, record, &log, NULL);
+    book_submit(b, &s3, record, &log, NULL);
+
+    Order buy = mk(4, 2, SIDE_BUY, 1010, 70);
+    CHECK(book_submit(b, &buy, record, &log, &rested) == BOOK_OK);
+    CHECK(log.n == 2);
+    if (log.n >= 2) {
+        CHECK(log.t[0].price == 1000 && log.t[0].qty == 30 && log.t[0].sell_id == 2);
+        CHECK(log.t[1].price == 1010 && log.t[1].qty == 30 && log.t[1].sell_id == 3);
+    }
+    CHECK(rested == 10); /* 1020 is above the limit: the rest becomes a bid */
+
+    Price p;
+    Qty   q;
+    CHECK(book_best_bid(b, &p, &q) == 1 && p == 1010 && q == 10);
+    CHECK(book_best_ask(b, &p, &q) == 1 && p == 1020 && q == 30);
+    CHECK(book_order_count(b) == 2);
+    book_destroy(b);
+}
+
+static void test_time_priority(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    TradeLog log = {.n = 0};
+    Order    first  = mk(1, 1, SIDE_BUY, 500, 40);
+    Order    second = mk(2, 2, SIDE_BUY, 500, 40);
+    book_submit(b, &first, record, &log, NULL);
+    book_submit(b, &second, record, &log, NULL);
+
+    Price p;
+    Qty   q;
+    CHECK(book_best_bid(b, &p, &q) == 1 && p == 500 && q == 80); /* total at the level */
+
+    Order sell = mk(3, 3, SIDE_SELL, 500, 50);
+    book_submit(b, &sell, record, &log, NULL);
+    CHECK(log.n == 2);
+    if (log.n >= 2) {
+        CHECK(log.t[0].buy_id == 1 && log.t[0].qty == 40);
+        CHECK(log.t[1].buy_id == 2 && log.t[1].qty == 10);
+        CHECK(log.t[0].aggressor == SIDE_SELL);
+    }
+    CHECK(book_best_bid(b, &p, &q) == 1 && p == 500 && q == 30);
+    CHECK(book_order_count(b) == 1);
+    book_destroy(b);
+}
+
+static void test_ioc_never_rests(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    TradeLog log = {.n = 0};
+    Qty      rested = 99;
+    Order    sell   = mk(1, 1, SIDE_SELL, 1000, 20);
+    book_submit(b, &sell, record, &log, NULL);
+
+    Order ioc = mk(2, 2, SIDE_BUY, 1000, 50);
+    ioc.flags = ORDER_IOC;
+    CHECK(book_submit(b, &ioc, record, &log, &rested) == BOOK_OK);
+    CHECK(log.n == 1 && log.t[0].qty == 20);
+    CHECK(rested == 0);
+    CHECK(book_order_count(b) == 0);
+    CHECK(book_best_bid(b, NULL, NULL) == 0);
+    book_destroy(b);
+}
+
+static void test_cancel(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    Order a  = mk(10, 1, SIDE_SELL, 1000, 100);
+    Order c  = mk(11, 1, SIDE_SELL, 1005, 100);
+    Order hit = mk(12, 2, SIDE_BUY, 1000, 30);
+    book_submit(b, &a, NULL, NULL, NULL);
+    book_submit(b, &c, NULL, NULL, NULL);
+    book_submit(b, &hit, NULL, NULL, NULL); /* a: 70 left */
+
+    Qty cancelled = 0;
+    CHECK(book_cancel(b, 10, &cancelled) == BOOK_OK);
+    CHECK(cancelled == 70);
+    CHECK(book_cancel(b, 10, &cancelled) == BOOK_NOT_FOUND);
+    CHECK(book_cancel(b, 999, NULL) == BOOK_NOT_FOUND);
+
+    Price p;
+    Qty   q;
+    CHECK(book_best_ask(b, &p, &q) == 1 && p == 1005 && q == 100);
+    CHECK(book_order_count(b) == 1);
+    CHECK(book_cancel(b, 11, NULL) == BOOK_OK);
+    CHECK(book_best_ask(b, NULL, NULL) == 0);
+    CHECK(book_order_count(b) == 0);
+    book_destroy(b);
+}
+
+static void test_duplicate_id(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    Order o   = mk(5, 1, SIDE_BUY, 900, 10);
+    Order dup = mk(5, 2, SIDE_SELL, 2000, 10);
+    CHECK(book_submit(b, &o, NULL, NULL, NULL) == BOOK_OK);
+    CHECK(book_submit(b, &dup, NULL, NULL, NULL) == BOOK_DUPLICATE_ID);
+    CHECK(book_order_count(b) == 1);
+    book_destroy(b);
+}
+
+/* Thousands of orders: growth, many levels, and no leaks (ASan checks at exit). */
+static void test_many_orders(void)
+{
+    OrderBook *b = book_create();
+    if (b == NULL) return;
+    TradeLog log = {.n = 0};
+    OrderId  id  = 1;
+    for (Price p = 1; p <= 2000; p++) {
+        Order o1 = mk(id++, 1, SIDE_BUY, p, 1);
+        Order o2 = mk(id++, 1, SIDE_BUY, p, 2);
+        book_submit(b, &o1, NULL, NULL, NULL);
+        book_submit(b, &o2, NULL, NULL, NULL);
+    }
+    CHECK(book_order_count(b) == 4000);
+
+    Price p;
+    Qty   q;
+    CHECK(book_best_bid(b, &p, &q) == 1 && p == 2000 && q == 3);
+
+    Order sweep = mk(id++, 2, SIDE_SELL, 1001, 100000);
+    Qty   rested = 0;
+    CHECK(book_submit(b, &sweep, record, &log, &rested) == BOOK_OK);
+    CHECK(log.n == 2000); /* levels 2000 down to 1001, two orders each */
+    CHECK(rested == 100000 - 3000);
+    CHECK(book_best_bid(b, &p, &q) == 1 && p == 1000);
+    CHECK(book_best_ask(b, &p, &q) == 1 && p == 1001);
+    CHECK(book_order_count(b) == 2001);
+    book_destroy(b); /* frees everything still resting */
+}
+
+int main(void)
+{
+    test_empty_book();
+    test_invalid_orders();
+    test_rest_without_crossing();
+    test_full_match_at_resting_price();
+    test_sweep_several_levels();
+    test_time_priority();
+    test_ioc_never_rests();
+    test_cancel();
+    test_duplicate_id();
+    test_many_orders();
+    return CP1_TEST_REPORT();
 }

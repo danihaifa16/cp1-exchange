@@ -6,12 +6,12 @@
  * (qty * price overflows 32 bits at about $43 million), so they are
  * signed 64-bit ticks. Always cast to int64_t BEFORE multiplying.
  */
-#ifndef CP1_MONEY_H
-#define CP1_MONEY_H
+#ifndef EXCHANGE_MONEY_H
+#define EXCHANGE_MONEY_H
 
 #include <stddef.h>
 #include <stdint.h>
-#include "types.h"
+#include "exchange/types.h"
 
 /* Parse "100", "100.0" or "100.01" into ticks (10000, 10000, 10001).
  * Returns 0 on success, -1 if malformed, negative, more than 2 decimals,
@@ -24,4 +24,4 @@ char *format_money(int64_t ticks, char *buf, size_t size);
 /* Milliseconds since 1970 (wall clock), for trades.csv `time_ms`. */
 int64_t now_ms(void);
 
-#endif /* CP1_MONEY_H */
+#endif /* EXCHANGE_MONEY_H */

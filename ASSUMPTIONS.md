@@ -13,33 +13,38 @@ kinds of things are still guesses:
 
 ## 1. Merging into the official repo (do this first)
 
-- [ ] Copy `src/book.c`, `protocol.c`, `net.c`, `queue.c` over the stubs and
-  make them compile against `include/exchange/*.h`. **Do not change the
-  official headers.** Expect to rename things:
-  - `book.h`: our API is `book_init/destroy/validate/submit/cancel/cancel_trader/best_bid/best_ask/count`,
-    with `TradeCallback(const Trade *, void *ctx)` and `SubmitResult`. The official
-    book may store `Order *`, use different names, or not have `trader`/`self_trade_prevention`.
-  - `queue.h`: ours is generic (`queue_init(q, capacity, item_size)`, `push/pop/close/size`).
-    The official one may be typed or have no `close`.
-  - `net.h`: ours returns 1 / 0 / -1 from `send_all`/`recv_all`. Check theirs.
-  - `types.h`: `Price`, `Qty` (u32), `OrderId` (u64 internal), `ClientOrderId` (u32),
-    `Side` ('B'/'S'), `ORDER_IOC` (0x01), `Order`/`Trade` fields.
-  - `protocol.h`: `Message` field names, `msg_encode`/`msg_decode` names.
+- [x] **Moved onto the official template (2 Dec).** `include/exchange/*.h` and
+  the official public tests are copied unchanged. The library now implements
+  the contract with the same design:
+  - `book.h`: opaque `OrderBook` (`book_create`), `BookStatus` results, a
+    duplicate-id check, `owner` instead of `trader`. There's no self-trade
+    switch in the official book, so X6 moved to the engine (`own_cross_price`).
+    The official `Trade` has no "left" fields, so the engine takes the open
+    quantity for FILL's `qty2` from its own `LiveOrder` list.
+  - `queue.h`: opaque `Queue` (`queue_create`), push/pop return 0 / -1.
+  - `net.h`: `send_all`/`send_msg` return **0** on success; `recv_msg` is -1
+    if the bytes don't decode; `tcp_listen(port, backlog)`.
+  - `types.h`: `OrderId` is `uint32_t`. Our `ClientOrderId` and `NAME_LEN`
+    moved to our own `include/exchange/common.h`; the UDP helpers to `udp.h`.
+  - `protocol.h`: `msg_encode` returns -1 for an unknown type or a symbol
+    longer than 8 characters.
 - [!] **`RejectReason` numbers.** Were guessed wrong; fixed on 2 Dec to the
   official `include/exchange/protocol.h`: INVALID=1, NOT_LOGGED_IN=2,
   UNKNOWN_SYMBOL=3, DUPLICATE_ID=4, NOT_FOUND=5, RISK_LIMIT=6, PRICE_BAND=7.
   `tests/e2e.sh` now checks `reason=3` and `reason=7`.
-- [ ] Use the skeleton's `src/exchange/main.c` (its argument parsing, signals
-  and shutdown order are given) and move our engine wiring into it, or keep
-  ours if it is equivalent. Same for `src/bot/main.c` and its
+- [x] Kept our `src/exchange/main.c` and `src/bot/main.c`: they do what the
+  skeleton's do (argument parsing, SIGPIPE ignored, Ctrl-C flag, the same
+  shutdown order, `bot_buy`/`bot_sell`/`bot_cancel`, a `Strategy` table).
+  Previously: use the skeleton's `src/exchange/main.c` or keep ours if it is equivalent. Same for `src/bot/main.c` and its
   `bot_buy`/`bot_sell`/`bot_cancel` and `Strategy` table.
 - [ ] `log.h`'s `LOG(...)` macro (Session 11): use it instead of our `printf`s.
-- [ ] Add our tests to `PUBLIC_TESTS` in the official `CMakeLists.txt`, add
-  `engine.c`, `symbols.c`, `money.c`, `bot.c`, `strategies.c` to it. Our
-  `tests/test.h` macros may need porting to the official test header.
-- [ ] Replace this repo's `REPORT.md` draft with the official template and
+- [x] `CMakeLists.txt` is the template's, with `money.c` in `exchange_core`,
+  `exchange_engine` and `bot_core` libraries, and our tests (`engine`, `bot`,
+  `symbols_money`, `e2e`) registered after the official `PUBLIC_TESTS`
+  (they need the engine and bot libraries). `tests/test.h` is kept for them.
+- [x] `REPORT.md` follows the template (header, sections 1–7); was: replace the draft with the official template and
   move our text into it.
-- [ ] Our CI run: does the GitHub Actions tick go green?
+- [x] Our CI run (the template's workflow, Ubuntu, ASan and TSan, warnings are errors): green on PR #2, 2 Dec.
 
 ## 2. Choices where the handout is silent
 
