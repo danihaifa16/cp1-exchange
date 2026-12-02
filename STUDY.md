@@ -4,13 +4,62 @@ The presentation rule: **every member speaks, and anyone may be asked about any 
 The code is split into five parts below. Each person learns **their part deeply**
 (every line) and **section 1 well enough** to describe the whole system.
 
-| Person | Part | Files (and functions) |
+Every file in the repository has exactly one owner. The split is balanced by **code
+lines** (headers included, tests and docs counted separately):
+
+| Person | Part | Code | Tests they own |
+|---|---|---|---|
+| **Daniel** | Order book, orders and fills | ~600 lines | `test_book.c`, part of `test_engine.c` |
+| **Leonard** | Wire protocol, sockets, market data | ~640 lines | `test_protocol.c`, `test_net.c`, part of `test_engine.c` |
+| **Manuel** | Threads, queue, events, shutdown | ~640 lines | `test_queue.c`, `e2e.sh`, part of `test_engine.c` |
+| **Ram** | Money, symbols, login, risk, reports, strategy, build | ~600 lines + build files | `test_symbols_money.c`, `test.h`, part of `test_engine.c` |
+| **Pablo** | The bot: connection, accounting, market data | ~740 lines | `test_bot.c` |
+
+Pablo's part is a little bigger, but it's the one the tournament grades, and the strategy has
+moved to Ram.
+
+### Every file, and who owns it
+
+| File | Owner | Notes |
 |---|---|---|
-| **Daniel** | Order book and order handling | `src/book.c`, `include/book.h`; in `src/exchange/engine.c`: `handle_login`, `handle_new_order`, `handle_cancel`, `handle_connect`, `handle_disconnect`, `settle`, `on_trade` (the FILL part), `live_*` |
-| **Leonard** | Wire protocol, sockets, market data | `src/protocol.c`, `src/net.c`, `include/protocol.h`, `include/net.h`; in `engine.c`: `publish`, `publish_quote`, `handle_subscribe`, the TRADE at the end of `on_trade` |
-| **Manuel** | Threads, queue, shutdown | `src/queue.c`, `include/queue.h`, `src/exchange/main.c` (all of it), `src/exchange/engine.h` (`Event`, `EngineIO`) |
-| **Ram** | Money, symbols, risk, reports, tests | `src/money.c`, `src/exchange/symbols.c`; in `engine.c`: `risk_check`, the `trades.csv` lines in `on_trade`, `engine_print_summary`, `engine_write_eod`; `tests/e2e.sh`, `tests/test_engine.c`, `tools/check.sh` |
-| **Pablo** | The trading bot (the tournament) | `src/bot/bot.h`, `src/bot/bot.c`, `src/bot/strategies.c`, `src/bot/main.c`, `tests/test_bot.c` |
+| `src/book.c`, `include/book.h` | Daniel | |
+| `src/exchange/engine.c` | **shared, by function** | see the table below |
+| `src/protocol.c`, `include/protocol.h` | Leonard | |
+| `src/net.c`, `include/net.h` | Leonard | TCP and UDP |
+| `include/types.h` | Leonard | `Price`, `Qty`, `Side`, `Order`, `Trade`, `RejectReason`: the shared vocabulary |
+| `src/queue.c`, `include/queue.h` | Manuel | |
+| `src/exchange/main.c` | Manuel | all of it |
+| `src/exchange/engine.h` | Manuel | `Event`, `EngineIO`, the `Engine`/`Account` structs |
+| `src/money.c`, `include/money.h` | Ram | |
+| `src/exchange/symbols.c`, `symbols.h` | Ram | |
+| `src/bot/strategies.c` | Ram | the market maker (moved from Pablo) |
+| `CMakeLists.txt`, `CMakePresets.json`, `tools/check.sh`, `tools/leaks.sh` | Ram | how to build and test |
+| `src/bot/bot.c`, `src/bot/bot.h`, `src/bot/main.c` | Pablo | |
+| `tests/test_book.c` | Daniel | |
+| `tests/test_protocol.c`, `tests/test_net.c` | Leonard | |
+| `tests/test_queue.c`, `tests/e2e.sh` | Manuel | |
+| `tests/test_symbols_money.c`, `tests/test.h`, `tests/symbols.txt` | Ram | |
+| `tests/test_bot.c` | Pablo (core tests) and Ram (`test_mm_*` strategy tests) | |
+| `tests/test_engine.c` | split by test, see the table below | |
+| `REPORT.md`, `ASSUMPTIONS.md` | everyone reads; see the report split in the group's `TASKS.md` | |
+
+### `src/exchange/engine.c`, function by function
+
+| Functions | Owner |
+|---|---|
+| `reply`, `to_trader`, `flush_ack`, `reject`, `live_find_client`, `live_find_oid`, `live_add`, `live_remove`, `open_qty`, `settle`, `on_trade` (FILL part), `handle_new_order`, `handle_cancel` | Daniel |
+| `publish`, `publish_quote`, `handle_subscribe`, `on_trade` (the TRADE at the end) | Leonard |
+| `engine_handle` (the dispatcher), `handle_connect`, `handle_disconnect` | Manuel |
+| `engine_init`, `engine_destroy`, `engine_symbol_index`, `engine_account`, `valid_name`, `handle_login`, `risk_check`, `on_trade` (trades.csv lines), `engine_print_summary`, `engine_write_eod` | Ram |
+
+### `tests/test_engine.c`, test by test
+
+| Tests | Owner |
+|---|---|
+| `test_duplicate_ids`, `test_invalid_orders`, `test_unknown_symbol`, `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_self_trade_prevention`, `test_many_live_orders` | Daniel |
+| `test_market_data_sequence` | Leonard |
+| `test_cancel_on_disconnect`, `test_bad_types` | Manuel |
+| `test_login_ok_and_ack`, `test_login_rejections_close`, `test_order_before_login`, `test_account_survives_reconnect`, `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit` | Ram |
 
 How to study: open your files next to this guide, read your section, then run your tests
 (`tools/check.sh` runs everything) and try the Q&A questions **out loud** without looking.
@@ -94,9 +143,6 @@ How to study: open your files next to this guide, read your section, then run yo
 The alternative we rejected for time: a hash map id → node for O(1) cancel (stretch X2).
 
 **`src/exchange/engine.c`, the order handling:**
-- `handle_login`, rule 1:
-  - REJECT and close the connection if: already logged in on this connection, bad name, name already connected, or too many accounts.
-  - Otherwise create or reuse the account (**position and cash survive reconnects**) and ACK.
 - `handle_new_order`, rules 2–3:
   - Checks in order: `NOT_LOGGED_IN` → `INVALID` → `UNKNOWN_SYMBOL` → `DUPLICATE_ID` → `risk_check` (Ram).
   - It does not send the ACK at once: it stores it in `ack_msg`, and `flush_ack` sends it just
@@ -109,10 +155,8 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
   (`qty` = filled now, `qty2` = still open).
 - `handle_cancel`: finds the order by client id only (rule 4: symbol not checked) → `book_cancel`
   → CANCELLED with the open qty. Otherwise REJECT `NOT_FOUND`.
-- `handle_disconnect`, rule 5: cancels all that trader's orders and sends nothing to them, since
-  they're gone. Publishes one QUOTE per symbol that changed.
 
-**Tests to show:** `test_book`, `test_engine` (`test_ack_then_fills`, `test_cancel_by_id_only`, `test_cancel_on_disconnect`, `test_account_survives_reconnect`).
+**Tests to show:** `test_book`; in `test_engine`: `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_duplicate_ids`, `test_self_trade_prevention`.
 
 **Likely questions:**
 - *Why does a buyer at 100.03 pay 100.01?* The trade happens at the resting price. The resting order was there first and set the price.
@@ -125,6 +169,13 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 ---
 
 ## 3. Leonard: wire protocol, sockets, market data
+
+**`include/types.h`**, the shared vocabulary everyone uses:
+- `Price` and `Qty` are `uint32_t` (prices in ticks); `ClientOrderId` is the bot's id; `OrderId`
+  is our internal id, `uint64_t`.
+- `Side` is `'B'` / `'S'`, the same letter as on the wire. `ORDER_IOC` is bit `0x01`.
+- `RejectReason` numbers are the official ones: INVALID=1, NOT_LOGGED_IN=2, UNKNOWN_SYMBOL=3,
+  DUPLICATE_ID=4, NOT_FOUND=5, RISK_LIMIT=6, PRICE_BAND=7. They travel in REJECT's `flags` byte.
 
 **`src/protocol.c`**
 - `put_u32` / `get_u32`: big-endian by **shifts**. `value >> 24` is the top byte.
@@ -224,7 +275,26 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 
   ASan reports nothing.
 
-**Tests to show:** `test_queue` under **TSan** (`tools/check.sh tsan`), and Ctrl-C on a running exchange printing "shutdown complete".
+**Events inside the engine (`engine.c`):**
+- `engine_handle`, the dispatcher:
+  - `EV_CONNECT` → `handle_connect` marks the slot open, not logged in yet.
+  - `EV_DISCONNECT` → `handle_disconnect`.
+  - `EV_SUBSCRIBE` → Leonard's `handle_subscribe`.
+  - `EV_MESSAGE`: ignored if the connection is closing; an unknown type → REJECT `INVALID`; LOGIN / NEW_ORDER / CANCEL go to their handlers; anything else a bot shouldn't send (e.g. a FILL) → REJECT `INVALID`.
+- `handle_disconnect`, rule 5: cancels all that trader's orders and sends nothing to them, since
+  they're gone. Publishes one QUOTE per symbol that changed.
+
+**`tests/e2e.sh`**: the whole system with real processes. It starts the real exchange and real bots
+on random ports, then checks:
+- a trade line in `trades.csv`
+- FILLs on both sides
+- cancel-on-disconnect after `kill -9`
+- a duplicate login refused
+- an unknown symbol and the price band rejected
+- a clean Ctrl-C
+
+**Tests to show:** `test_queue` under **TSan** (`tools/check.sh tsan`), `e2e.sh`,
+`test_cancel_on_disconnect`, `test_bad_types`, and Ctrl-C on a running exchange printing "shutdown complete".
 
 **Likely questions:**
 - *Why `while` and not `if`?* Spurious wake-ups, and another thread may have taken the item first.
@@ -236,7 +306,7 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 
 ---
 
-## 5. Ram: money, symbols, risk, reports, tests
+## 5. Ram: money, symbols, login, risk, reports, strategy, build
 
 **`src/money.c`**
 - `parse_price("100.01") → 10001`: digit by digit, no floating point.
@@ -249,6 +319,13 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 - Each line is `NAME [REFPRICE]`, and `#` starts a comment.
 - Names are 1–8 of A–Z, 0–9 and `.`. The reference price goes through `parse_price`.
 - `tests/symbols.txt` is our example file.
+
+**Login and accounts, in `engine.c`:**
+- `handle_login`, rule 1:
+  - REJECT and close the connection if: already logged in on this connection, bad name, name already connected, or too many accounts.
+  - Otherwise create or reuse the account (**position and cash survive reconnects**) and ACK.
+  - `valid_name`: 1–8 of A–Z, a–z, 0–9, `_`, `-`, `.` (no comma, since names go into CSV files).
+- `engine_init` sets up one book per symbol and writes the `trades.csv` header; `engine_destroy` frees the books and every account's `live` array.
 
 **`risk_check`, in `engine.c`** (S3):
 - `REJ_RISK_LIMIT` if qty > `--max-order-qty`, or if the order could pass `--max-pos`
@@ -267,16 +344,38 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
   - `mark` = the last trade price, or the reference price if there was no trade.
   - `pnl = cash + position × mark`.
 
-**Tests (5 points for "your own tests"):**
-- `tests/e2e.sh` starts the **real** exchange and real bots on random ports, then checks:
-  - a trade line in `trades.csv`
-  - FILLs on both sides
-  - cancel-on-disconnect after `kill -9`
-  - a duplicate login refused
-  - an unknown symbol and the price band rejected
-  - a clean Ctrl-C
-- `tests/test_engine.c` drives the engine with a fake network and checks exact replies.
-- `tools/check.sh` builds and runs everything under ASan and TSan.
+**Tests to show** (5 points for "your own tests"):
+- `test_symbols_money`
+- in `test_engine`: the login tests, `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit`
+- in `test_bot`: `test_mm_never_crosses`, `test_mm_waits_for_market`, `test_mm_requote_threshold`, `test_mm_respects_limit`
+- `tests/test.h` is the small `CHECK` / `RUN` test framework every test file uses.
+
+**`src/bot/strategies.c`**: strategies as tables of function pointers (`Strategy`).
+- **`mm`, the market maker we use in the tournament:**
+  - It doesn't quote until it has seen the market (a QUOTE or TRADE).
+  - `fair = mid − skew × position / qty`. When long, both prices go down, so we sell more easily and buy less.
+  - `bid = fair − spread`, `ask = fair + spread`.
+  - **Never crosses the book:** bid ≤ best ask − 1, ask ≥ best bid + 1. Crossing pays the spread.
+  - `within_limit`: never lets position + open orders on a side pass `--max-pos`.
+  - `keep_quote`: at most one order per side, and it **only cancels and replaces when the price
+    is off by at least `--requote` ticks** (default 2). That stays far below the 200 messages/second
+    limit, and avoids most "not found" rejects: cancels that arrive after the order already filled.
+- `random`, `buy`, `sell`: for local demos only. **`random` crosses the spread**, so never use it in the tournament.
+
+**Why this strategy:**
+- The house market makers quote ACME 6 cents wide (IBEX 4 cents).
+- `--spread 2` (4 cents wide, **inside** them) makes us the best price, so the noise traders hit
+  **us**. That's more fills, but more losses when the price trends.
+- `--spread 3` (6 cents, level with `mm_…1`) trades less, against less one-way flow.
+- Practice results: 19:30 session, `--spread 2`, few fills: +6.59. 20:00 session, `--spread 2 --qty 20`,
+  881 fills while ACME fell a dollar: −331. The 21:00 session tests `--spread 3 --skew 2 --qty 10 --requote 2`.
+- The professor's numbers from the demo run: resting earned about +1 cent per share, crossing lost about the same.
+
+**Build files:**
+- `CMakeLists.txt`: builds the library, the exchange and the bot, and registers every test with `ctest`.
+- `CMakePresets.json`: the `asan` and `tsan` presets.
+- `tools/check.sh`: builds and runs everything under ASan **and** TSan.
+- `tools/leaks.sh`: the macOS leak check (LeakSanitizer doesn't work on Apple Silicon).
 
 **Tournament check (graded):** after each practice session, download its `eod.csv` from the course
 website and compare our row's position and cash with what the bot printed. They must be equal.
@@ -286,10 +385,16 @@ website and compare our row's position and cash with what the bot printed. They 
 - *Why count open orders in the risk limit?* Otherwise ten orders of 100 shares, each under the
   limit on its own, could all fill and pass it together.
 - *Why `fflush` after every trade?* The audit trail must survive a crash.
+- *How does the market maker get rid of inventory?* The skew moves both quotes against the position, so the side that reduces it gets hit more.
+- *Why does a market maker lose when the price trends?* Traders pushing the price keep buying from us
+  as it rises (or selling to us as it falls). We end up on the wrong side of the move.
 
 ---
 
 ## 6. Pablo: the trading bot (what the tournament grades)
+
+The strategy (`strategies.c`) is in Ram's section: the bot core calls it through the `Strategy`
+table of function pointers, and knows nothing about how it decides.
 
 **Design:** one thread with **`poll()`** on the TCP socket, the UDP socket and a timer.
 - There's nothing to lock.
@@ -328,43 +433,23 @@ website and compare our row's position and cash with what the bot printed. They 
 - `bot_report`: `position`, `cash` in dollars with two decimals (the same units as `eod.csv`),
   `mark` (the last trade price), `pnl = cash + position × mark`.
 
-**`src/bot/strategies.c`**: strategies as tables of function pointers (`Strategy`).
-- **`mm`, the market maker we use in the tournament:**
-  - It doesn't quote until it has seen the market (a QUOTE or TRADE).
-  - `fair = mid − skew × position / qty`. When long, both prices go down, so we sell more easily and buy less.
-  - `bid = fair − spread`, `ask = fair + spread`.
-  - **Never crosses the book:** bid ≤ best ask − 1, ask ≥ best bid + 1. Crossing pays the spread.
-  - `within_limit`: never lets position + open orders on a side pass `--max-pos`.
-  - `keep_quote`: at most one order per side, and it **only cancels and replaces when the price
-    changes**. That stays far below the 200 messages/second limit and avoids NOT_FOUND storms.
-- `random`, `buy`, `sell`: for local demos only. **`random` crosses the spread**, so never use it in the tournament.
-
-**Why this strategy:**
-- The house market makers quote ACME 6 cents wide (IBEX 4 cents).
-- We quote `--spread 2`, i.e. 4 cents wide, **inside** them. So we're the best price, and the
-  noise traders' orders hit **us**.
-- The professor's numbers from the demo run: resting earned about +1 cent per share, crossing lost about the same.
-
 **Tournament command:**
 ```bash
 ./build/bot --host cp1-exchange-ie.polandcentral.cloudapp.azure.com --port 9000 --md-port 9001 \
-  --name GROUPNAME --symbol ACME --strategy mm --price 100.00 --spread 2 --skew 1 --qty 20 \
-  --max-pos 300 --interval-ms 200 | tee tournament.log
+  --name GROUPNAME --symbol ACME --strategy mm --price 100.00 --spread 3 --skew 2 --qty 10 \
+  --max-pos 300 --requote 2 --interval-ms 200 | tee tournament.log
 ```
 If 9000/9001 are blocked, use `--port 443 --md-port 443`. Start it a few minutes early; it waits
 for the session. **Never restart it mid-session**: the exchange keeps our position, but a new
 bot would count from zero and no longer match `eod.csv`.
 
-**Tests to show:** `test_bot`:
-- partial fills, a fill after a cancel, gap detection
-- `test_mm_never_crosses`, `test_mm_waits_for_market`, `test_mm_respects_limit`
+**Tests to show:** `test_bot`: partial fills, a fill after a cancel, gap detection, `test_bots_match_exchange_books`.
 
 **Likely questions:**
 - *Why `poll` and not two threads?* One thread means no locks and no races on the bot's state, and it's enough for two sockets.
 - *Why is accounting in the core?* It must be right whatever strategy runs. A strategy bug can't corrupt position or cash.
 - *What happens if a FILL arrives after we sent CANCEL?* It's applied like any other fill, and
   the later NOT_FOUND changes nothing. That keeps us equal to `eod.csv`.
-- *How does the market maker get rid of inventory?* The skew moves both quotes against the position, so the side that reduces it gets hit more.
 
 ---
 

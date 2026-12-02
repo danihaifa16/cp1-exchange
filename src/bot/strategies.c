@@ -86,7 +86,12 @@ static void random_timer(Bot *b) {
 static void keep_quote(Bot *b, Side side, Price want, int allowed) {
     BotOrder *o = bot_find_side(b, 0, side);
     if (o != NULL) {
-        if (!allowed || o->price != want) {
+        /* Replace only when the price is off by at least `requote` ticks.
+         * Chasing every 1-cent move sends many CANCELs, and some arrive
+         * after the order has already filled (REJECT "not found"). */
+        Price diff = o->price > want ? o->price - want : want - o->price;
+        Price min_move = b->p.requote ? b->p.requote : 1;
+        if (!allowed || diff >= min_move) {
             bot_cancel(b, o->id); /* replaced on a later tick, after CANCELLED */
         }
         return;
