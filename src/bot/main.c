@@ -9,7 +9,7 @@
  * Usage: ./bot --name NAME [--host localhost] [--port 9000] [--md-port 9001]
  *              [--symbol ACME] [--strategy random|mm|buy|sell]
  *              [--interval-ms 500] [--qty 10] [--max-pos 100] [--price 100.00]
- *              [--spread 5] [--skew 2] [--count 1] [--duration S] [--seed N] [--quiet]
+ *              [--spread 5] [--skew 2] [--requote 2] [--count 1] [--duration S] [--seed N] [--quiet]
  */
 #include <errno.h>
 #include <getopt.h>
@@ -19,6 +19,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
@@ -41,6 +43,39 @@ static int64_t mono_ms(void) {
     return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
+/* If the exchange disappears without its "connection closed" reaching us
+ * (seen in a practice session over a phone hotspot), recv() would wait
+ * forever and the bot would never print its summary. TCP keepalive makes
+ * the operating system probe an idle connection: after 10 s of silence,
+ * 3 probes 5 s apart. A dead exchange answers with a reset or not at all,
+ * recv() then fails, and the bot ends normally. A live exchange just
+ * answers the probes. */
+static void enable_keepalive(int fd) {
+    int one = 1;
+    if (setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof one) != 0) {
+        perror("SO_KEEPALIVE");
+        return;
+    }
+    int idle = 10, intvl = 5, cnt = 3;
+#if defined(TCP_KEEPALIVE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPALIVE, &idle, sizeof idle); /* macOS */
+#elif defined(TCP_KEEPIDLE)
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof idle);  /* Linux */
+#else
+    (void)idle;
+#endif
+#ifdef TCP_KEEPINTVL
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &intvl, sizeof intvl);
+#else
+    (void)intvl;
+#endif
+#ifdef TCP_KEEPCNT
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &cnt, sizeof cnt);
+#else
+    (void)cnt;
+#endif
+}
+
 /* BotSendFn: the core sends through the TCP socket. */
 static int tcp_send(const Message *m, void *ctx) {
     return send_msg(*(int *)ctx, m);
@@ -58,7 +93,7 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "usage: %s --name NAME [--host H] [--port N] [--md-port N] [--symbol S]\n"
             "          [--strategy mm|random|buy|sell] [--interval-ms N] [--qty N]\n"
-            "          [--max-pos N] [--price P] [--spread TICKS] [--skew TICKS]\n"
+            "          [--max-pos N] [--price P] [--spread TICKS] [--skew TICKS] [--requote TICKS]\n"
             "          [--count N] [--duration S] [--seed N] [--quiet]\n", prog);
 }
 
@@ -87,6 +122,7 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->p.price = 10000;
     o->p.spread = 5;
     o->p.skew = 2;
+    o->p.requote = 2;
     o->p.count = 1;
     o->p.seed = (unsigned)time(NULL) ^ (unsigned)getpid();
     static const struct option longopts[] = {
@@ -96,6 +132,7 @@ static int parse_options(int argc, char **argv, Options *o) {
         {"interval-ms", required_argument, NULL, 'i'}, {"qty", required_argument, NULL, 'q'},
         {"max-pos", required_argument, NULL, 'M'},  {"price", required_argument, NULL, 'P'},
         {"spread", required_argument, NULL, 'w'},   {"skew", required_argument, NULL, 'k'},
+        {"requote", required_argument, NULL, 'R'},
         {"count", required_argument, NULL, 'c'},    {"duration", required_argument, NULL, 'd'},
         {"seed", required_argument, NULL, 'r'},     {"quiet", no_argument, NULL, 'Q'},
         {"help", no_argument, NULL, 'h'},           {NULL, 0, NULL, 0},
@@ -116,6 +153,7 @@ static int parse_options(int argc, char **argv, Options *o) {
         case 'P': if (parse_price(optarg, &o->p.price) != 0 || o->p.price == 0) return -1; break;
         case 'w': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.spread = (Price)v; break;
         case 'k': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.skew = (Price)v; break;
+        case 'R': if (!num(optarg, 1, 1000000, &v)) return -1; o->p.requote = (Price)v; break;
         case 'c': if (!num(optarg, 1, 1000000, &v)) return -1; o->p.count = (long)v; break;
         case 'd': if (!num(optarg, 0, 86400, &v)) return -1; o->duration_s = (long)v; break;
         case 'r': if (!num(optarg, 0, UINT32_MAX, &v)) return -1; o->p.seed = (unsigned)v; break;
@@ -192,15 +230,31 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
+    /* Between sessions the course exchange refuses connections: retry every
+     * 3 s until it opens (announcement), so the bot can be started early.
+     * Ctrl-C while waiting just exits. */
     int fd = tcp_connect(o.host, o.port);
+    while (fd < 0 && !atomic_load(&g_stop)) {
+        fprintf(stderr, "cannot connect to %s:%u, retrying in 3 s\n", o.host, o.port);
+        sleep(3);
+        fd = tcp_connect(o.host, o.port);
+    }
     if (fd < 0) {
         return 1;
     }
+    enable_keepalive(fd);
     if (do_login(fd, o.name) != 0) {
         close(fd);
         return 1;
     }
     int ufd = udp_bind(0);
+    if (ufd >= 0) {
+        /* Market data comes in bursts (every trade and quote of every bot).
+         * A bigger receive buffer loses fewer datagrams while we are busy.
+         * Best effort: the default still works if the OS refuses. */
+        int rcvbuf = 4 * 1024 * 1024;
+        (void)setsockopt(ufd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
+    }
     NetAddr md;
     if (ufd < 0 || udp_resolve(o.host, o.md_port, &md) != 0) {
         close(fd);
@@ -221,11 +275,16 @@ int main(int argc, char **argv) {
         if (o.duration_s > 0 && now - start >= o.duration_s * 1000) {
             break;
         }
-        if (bot.md_msgs == 0 && now >= next_sub) { /* UDP can lose SUBSCRIBE too */
+        /* SUBSCRIBE at start, then about every 30 s for the whole session
+         * (course announcement). Over the internet, a home or campus router
+         * forgets a UDP "connection" that sends nothing for ~30-60 s, and the
+         * exchange's datagrams would stop reaching us. Until the first
+         * datagram arrives, retry every 5 s: the first SUBSCRIBE may be lost. */
+        if (now >= next_sub) {
             Message s = {0};
             s.type = MSG_SUBSCRIBE;
             (void)udp_send_msg(ufd, &md, &s);
-            next_sub = now + 1000;
+            next_sub = now + (bot.md_msgs == 0 ? 5000 : 30000);
         }
         if (now >= next_tick) {
             if (bot.strategy->on_timer != NULL) {

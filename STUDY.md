@@ -1,0 +1,462 @@
+# Study guide: who explains what
+
+The presentation rule: **every member speaks, and anyone may be asked about any line**.
+The code is split into five parts below. Each person learns **their part deeply**
+(every line) and **section 1 well enough** to describe the whole system.
+
+Every file in the repository has exactly one owner. The split is balanced by **code
+lines** (headers included, tests and docs counted separately):
+
+| Person | Part | Code | Tests they own |
+|---|---|---|---|
+| **Daniel** | Order book, orders and fills | ~600 lines | `test_book.c`, part of `test_engine.c` |
+| **Leonard** | Wire protocol, sockets, market data | ~640 lines | `test_protocol.c`, `test_net.c`, part of `test_engine.c` |
+| **Manuel** | Threads, queue, events, shutdown | ~640 lines | `test_queue.c`, `e2e.sh`, part of `test_engine.c` |
+| **Ram** | Money, symbols, login, risk, reports, strategy, build | ~600 lines + build files | `test_symbols_money.c`, `test.h`, part of `test_engine.c` |
+| **Pablo** | The bot: connection, accounting, market data | ~740 lines | `test_bot.c` |
+
+Pablo's part is a little bigger, but it's the one the tournament grades, and the strategy has
+moved to Ram.
+
+### Every file, and who owns it
+
+| File | Owner | Notes |
+|---|---|---|
+| `src/book.c`, `include/book.h` | Daniel | |
+| `src/exchange/engine.c` | **shared, by function** | see the table below |
+| `src/protocol.c`, `include/protocol.h` | Leonard | |
+| `src/net.c`, `include/net.h` | Leonard | TCP and UDP |
+| `include/types.h` | Leonard | `Price`, `Qty`, `Side`, `Order`, `Trade`, `RejectReason`: the shared vocabulary |
+| `src/queue.c`, `include/queue.h` | Manuel | |
+| `src/exchange/main.c` | Manuel | all of it |
+| `src/exchange/engine.h` | Manuel | `Event`, `EngineIO`, the `Engine`/`Account` structs |
+| `src/money.c`, `include/money.h` | Ram | |
+| `src/exchange/symbols.c`, `symbols.h` | Ram | |
+| `src/bot/strategies.c` | Ram | the market maker (moved from Pablo) |
+| `CMakeLists.txt`, `CMakePresets.json`, `tools/check.sh`, `tools/leaks.sh` | Ram | how to build and test |
+| `src/bot/bot.c`, `src/bot/bot.h`, `src/bot/main.c` | Pablo | |
+| `tests/test_book.c` | Daniel | |
+| `tests/test_protocol.c`, `tests/test_net.c` | Leonard | |
+| `tests/test_queue.c`, `tests/e2e.sh` | Manuel | |
+| `tests/test_symbols_money.c`, `tests/test.h`, `tests/symbols.txt` | Ram | |
+| `tests/test_bot.c` | Pablo (core tests) and Ram (`test_mm_*` strategy tests) | |
+| `tests/test_engine.c` | split by test, see the table below | |
+| `REPORT.md`, `ASSUMPTIONS.md` | everyone reads; see the report split in the group's `TASKS.md` | |
+
+### `src/exchange/engine.c`, function by function
+
+| Functions | Owner |
+|---|---|
+| `reply`, `to_trader`, `flush_ack`, `reject`, `live_find_client`, `live_find_oid`, `live_add`, `live_remove`, `open_qty`, `settle`, `on_trade` (FILL part), `handle_new_order`, `handle_cancel` | Daniel |
+| `publish`, `publish_quote`, `handle_subscribe`, `on_trade` (the TRADE at the end) | Leonard |
+| `engine_handle` (the dispatcher), `handle_connect`, `handle_disconnect` | Manuel |
+| `engine_init`, `engine_destroy`, `engine_symbol_index`, `engine_account`, `valid_name`, `handle_login`, `risk_check`, `on_trade` (trades.csv lines), `engine_print_summary`, `engine_write_eod` | Ram |
+
+### `tests/test_engine.c`, test by test
+
+| Tests | Owner |
+|---|---|
+| `test_duplicate_ids`, `test_invalid_orders`, `test_unknown_symbol`, `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_self_trade_prevention`, `test_many_live_orders` | Daniel |
+| `test_market_data_sequence` | Leonard |
+| `test_cancel_on_disconnect`, `test_bad_types` | Manuel |
+| `test_login_ok_and_ack`, `test_login_rejections_close`, `test_order_before_login`, `test_account_survives_reconnect`, `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit` | Ram |
+
+How to study: open your files next to this guide, read your section, then run your tests
+(`tools/check.sh` runs everything) and try the Q&A questions **out loud** without looking.
+
+---
+
+## 1. The whole system in five minutes (everyone)
+
+```
+  bots ──TCP──> client thread (1 per bot) ──┐
+                                            ├──> queue ──> engine thread ──> TCP replies (ACK/FILL/CANCELLED/REJECT)
+  bots ──UDP SUBSCRIBE──> market-data thread┘                          ├──> trades.csv
+                                                                       └──> UDP market data (QUOTE/TRADE)
+```
+
+**The single-writer rule:**
+- Only the **engine thread** touches the order books and accounts, and only it writes replies to sockets.
+- The other threads just read and push events onto the queue.
+- So the books need **no locks**, and replies can never arrive out of order.
+
+**One order's journey**, e.g. bot `dana` sends `BUY 40 ACME @ 100.03`:
+1. **Bot** (`bot_buy` → `place` in `bot.c`) builds a `Message`; `send_msg` (`net.c`) encodes it
+   into 32 big-endian bytes (`msg_encode`, `protocol.c`) and sends it over TCP.
+2. **Client thread** (`client_thread`, `exchange/main.c`): `recv_all` waits for all 32 bytes,
+   `msg_decode` turns them back into a `Message`, and it pushes an `EV_MESSAGE` event onto the **queue** (`queue.c`).
+3. **Engine thread** pops it and calls `engine_handle` → `handle_new_order` (`engine.c`):
+   - Checks in order: logged in? valid fields? known symbol? duplicate id? risk limits (`risk_check`)?
+   - Any failure → **REJECT** with the reason, and nothing else happens.
+4. If it passes, the engine gives it an internal id, remembers the mapping (`live_add`), and prepares the **ACK**.
+5. `book_submit` (`book.c`) walks the sell side from the cheapest price while prices cross. For each match it calls `on_trade`:
+   - **ACK** sent first (`flush_ack`)
+   - one line appended to `trades.csv`
+   - **FILL to both traders** (`settle`), which also updates their position and cash
+   - a **TRADE** on UDP market data
+6. The remainder **rests** in the book. An IOC order's remainder is **CANCELLED** instead.
+7. A **QUOTE** (new best bid/ask) goes to every market-data subscriber.
+8. **Bot** reads the FILL (`bot_on_message`), updates its position and cash, and the strategy reacts.
+
+**Money is never a `double`:**
+- Prices are integer **ticks** (1 tick = 1 cent, so 100.03 = `10003`).
+- Cash and P&L are `int64_t`, and every `qty * price` is cast to 64 bits **before** multiplying.
+
+---
+
+## 2. Daniel: order book and order handling
+
+**`src/book.c`**: one symbol's book.
+- **Data structure:** each side is a **singly linked list sorted best-first**.
+  - `bids`: highest price first. `asks`: lowest price first.
+  - Inside one price, oldest first.
+- `insert_sorted`: walks until it finds an order with a **strictly worse** price and inserts
+  before it (`goes_before`). An equal price goes **after**, which is time priority.
+- **`OrderNode **pp`**, the pointer-to-pointer trick (explained at the top of the file):
+  - `pp` points at a *link*: first `&book->bids`, then some node's `next`.
+  - `*pp = x` inserts or removes at that spot.
+  - `pp = &(*pp)->next` steps forward.
+  - Removing the head and removing from the middle is then the same code.
+- `book_submit`:
+  - `book_validate`: side B/S, qty > 0, price > 0, no flag other than IOC.
+  - If the order may rest, `malloc` the node **before** trading. Then an out-of-memory
+    reject leaves the book unchanged.
+  - Loop while the opposite head `crosses`. The traded qty is the **smaller** of the two
+    orders. The trade price is the **resting** order's price, never the incoming limit.
+  - The callback reports each trade; a fully filled resting node is unlinked and `free`d.
+  - The remainder rests (`insert_sorted`), unless IOC. An unused node is `free`d (`free(NULL)` is fine).
+  - **X6 self-trade prevention** (`self_trade_prevention`, off unless `--self-trade-prevention`):
+    if the resting order belongs to the same trader, stop. The rest is CANCELLED.
+- `book_cancel`: linear search by id in both lists. `book_cancel_trader`: removes all of one
+  trader's orders (cancel-on-disconnect).
+- `best_level`: the head's price, plus the **sum** of qty of every node at that price.
+
+**Costs (big-O), n = resting orders:**
+
+| Operation | Cost | Why |
+|---|---|---|
+| best bid/ask | O(1) for the price | the head of the list |
+| submit (rest) | O(n) | `insert_sorted` walks the list |
+| match | O(1) per fill | take from the head |
+| cancel | O(n) | linear search |
+
+The alternative we rejected for time: a hash map id → node for O(1) cancel (stretch X2).
+
+**`src/exchange/engine.c`, the order handling:**
+- `handle_new_order`, rules 2–3:
+  - Checks in order: `NOT_LOGGED_IN` → `INVALID` → `UNKNOWN_SYMBOL` → `DUPLICATE_ID` → `risk_check` (Ram).
+  - It does not send the ACK at once: it stores it in `ack_msg`, and `flush_ack` sends it just
+    before the first FILL, or right after matching. This **guarantees ACK before FILL**.
+- **Two ids:** the bot's `client_id` and our internal `oid`.
+  - The book only knows `oid`; the bot only knows its own id.
+  - `LiveOrder` (per account, a growable array, `live_add` doubles it with `realloc`) maps one to the other.
+  - Once an order is filled or cancelled, `live_remove` forgets it, so the bot may reuse that id.
+- `settle`: updates position and cash for one side of a trade, then sends that trader's FILL
+  (`qty` = filled now, `qty2` = still open).
+- `handle_cancel`: finds the order by client id only (rule 4: symbol not checked) → `book_cancel`
+  → CANCELLED with the open qty. Otherwise REJECT `NOT_FOUND`.
+
+**Tests to show:** `test_book`; in `test_engine`: `test_ack_then_fills`, `test_ioc_replies`, `test_cancel_by_id_only`, `test_duplicate_ids`, `test_self_trade_prevention`.
+
+**Likely questions:**
+- *Why does a buyer at 100.03 pay 100.01?* The trade happens at the resting price. The resting order was there first and set the price.
+- *How do you keep time priority?* A new order goes after every order at the same price.
+- *Who frees an `OrderNode`?*
+  - The book frees it when the order is fully filled (`book_submit`), cancelled (`list_cancel`, `list_cancel_trader`), or at `book_destroy`.
+  - `engine_destroy` frees the `live` arrays.
+- *Why is the ACK delayed?* The first FILL is sent from inside the trade callback. The ACK must already be out before it.
+
+---
+
+## 3. Leonard: wire protocol, sockets, market data
+
+**`include/types.h`**, the shared vocabulary everyone uses:
+- `Price` and `Qty` are `uint32_t` (prices in ticks); `ClientOrderId` is the bot's id; `OrderId`
+  is our internal id, `uint64_t`.
+- `Side` is `'B'` / `'S'`, the same letter as on the wire. `ORDER_IOC` is bit `0x01`.
+- `RejectReason` numbers are the official ones: INVALID=1, NOT_LOGGED_IN=2, UNKNOWN_SYMBOL=3,
+  DUPLICATE_ID=4, NOT_FOUND=5, RISK_LIMIT=6, PRICE_BAND=7. They travel in REJECT's `flags` byte.
+
+**`src/protocol.c`**
+- `put_u32` / `get_u32`: big-endian by **shifts**. `value >> 24` is the top byte.
+  - In `get_u32`, each byte is cast to `uint32_t` **before** shifting. A byte promoted to a plain `int`
+    and shifted 24 places could overflow.
+- `msg_encode`:
+  - `memset` all 32 bytes to 0 first, because unused fields and the reserved byte must be 0.
+  - Then each field goes at its offset (`OFF_*` in `protocol.h`).
+  - The symbol is copied up to 8 chars; the rest stays 0.
+- `msg_decode`: the reverse.
+  - It adds its own `'\0'` after the 8 symbol bytes, because an 8-char symbol has none on the wire.
+  - It returns -1 for an unknown type letter.
+- **Never send a struct:** the compiler adds padding, and the Mac is little-endian.
+  `10001` sent with `memcpy` would arrive as `287768576`.
+
+**`src/net.c`**
+- `send_all` / `recv_all`: **TCP is a byte stream**. One `recv` can return 1 byte of a message,
+  or parts of two messages. Both loop until all `len` bytes are done.
+  - `EINTR` (a signal interrupted the call) means try again.
+  - `recv` returning 0 means the peer closed. That's a clean close (0) if nothing of this message
+    had arrived yet, and an error (-1) in the middle of a message.
+- `tune_socket`:
+  - `TCP_NODELAY` sends small messages immediately, instead of Nagle's algorithm batching them.
+  - `SO_NOSIGPIPE` (macOS) / `MSG_NOSIGNAL` (Linux): writing to a closed peer returns an error
+    instead of killing the process with `SIGPIPE`.
+- `tcp_listen`: `socket` → `SO_REUSEADDR` (restart without waiting for old connections to time out) → `bind` → `listen`.
+- `tcp_connect`: `getaddrinfo` resolves the host name, then `connect`.
+- UDP:
+  - `udp_bind`, `udp_resolve`.
+  - `udp_send_msg`: one message = one datagram.
+  - `udp_recv_msg`: its buffer is **33** bytes, so a datagram longer than 32 can be spotted and ignored.
+  - `net_addr_equal`: same IP **and** port.
+
+**Market data, in `engine.c`:**
+- `publish`: stamps `++md_seq`, so sequence numbers start at 1 and go up by 1 over **all**
+  symbols together. Then it sends to **every** subscriber.
+- `publish_quote`: best bid in `qty`/`price`, best ask in `qty2`/`price2`; 0/0 for an empty side.
+- `handle_subscribe`:
+  - A duplicate address is ignored.
+  - Otherwise it adds the subscriber, then sends a **snapshot** (one QUOTE per symbol) to
+    **everyone**, not only the newcomer. Sending it only to the newcomer would leave a gap in
+    everyone else's sequence numbers.
+
+**Tests to show:** `test_protocol` (exact bytes), `test_net` (messages split into pieces, peer closing mid-message), and `test_engine`'s `test_market_data_sequence`.
+
+**Likely questions:**
+- *Why big-endian?* The protocol says network byte order, so every machine reads the same bytes.
+- *Why can `recv` return part of a message?* TCP guarantees order, not message boundaries.
+- *Why UDP for market data?* One datagram reaches every subscriber, with no waiting for a slow
+  one. Losing a QUOTE is OK, because the next one replaces it. Gaps are visible through the sequence numbers.
+
+---
+
+## 4. Manuel: threads, queue, clean shutdown
+
+**`src/queue.c`**: bounded blocking FIFO, a ring buffer.
+- `head` = the oldest item; the tail is `(head + count) % capacity`; items are copied in by value (`memcpy`).
+- One mutex `lock` and two condition variables:
+  - `not_full`: producers wait here.
+  - `not_empty`: the consumer waits here.
+- **`while`, not `if`, around `pthread_cond_wait`:** a wake-up can be spurious, or another
+  thread can take the slot first, so re-check after waking.
+- `pthread_cond_wait` **unlocks while sleeping** and re-locks before returning.
+- `queue_close`: `closed = true` + **broadcast** both condvars, so *every* sleeper wakes and sees it.
+  - `queue_pop` still delivers what's left, and returns false only when closed **and** empty.
+- `queue_size` reads under the lock, because reading without it would be a data race that TSan reports.
+
+**`src/exchange/main.c`**: the threads around the engine.
+- **Events** (`engine.h`: `EV_CONNECT`, `EV_MESSAGE`, `EV_DISCONNECT`, `EV_SUBSCRIBE`) are what
+  the threads push. `EngineIO` holds function pointers for `send`, `close_conn` and `publish`,
+  so the engine can be tested with a fake network.
+- `add_client` (accept loop):
+  - Under `srv->lock`, find a free slot and count it in `active`.
+  - Push `EV_CONNECT` **before** starting the thread, so the engine knows the slot before any message from it.
+  - Hold the lock across `pthread_create` and the line that records the thread handle. The new
+    thread's first step takes that same lock, so it can't disconnect before its handle is saved.
+- `client_thread`:
+  - Loops `recv_all` 32 bytes → `msg_decode` → push `EV_MESSAGE`. An unknown type sets `bad_type`, and the engine REJECTs it.
+  - On close, pushes `EV_DISCONNECT` and returns.
+  - It **never sends and never closes**.
+- `engine_thread`: pops events → `engine_handle`. After an `EV_DISCONNECT`, `release_client`:
+  - **joins** that client thread (it has already pushed its last event)
+  - `close`s the fd, frees the slot, `active--`
+  - when `active` reaches 0, signals `all_gone`
+- `market_data_thread`: `poll` with a 200 ms timeout, so it notices `g_stop`. Each SUBSCRIBE datagram is pushed with the sender's address.
+- Signals:
+  - Ctrl-C only sets `g_stop`, an `atomic_int` (safe to set from a handler and read from any thread).
+  - `SIGPIPE` is ignored, so a bot quitting can't kill the exchange.
+  - The accept loop uses `poll` with a 200 ms timeout to re-check `g_stop`.
+- **Clean shutdown (C4), in this order:**
+  1. `close(lfd)`: no new traders.
+  2. Join the market-data thread: no new subscribers.
+  3. `shutdown(fd, SHUT_RDWR)` on every client. Each blocked `recv_all` returns, each client thread pushes `EV_DISCONNECT`.
+  4. Wait on `all_gone` until the engine has handled every disconnect (`active == 0`).
+  5. `queue_close` → the engine drains the rest and returns → join it.
+  6. End-of-day report (Ram), `engine_destroy`, `queue_destroy`, destroy mutex and condvar, close the UDP socket and `trades.csv`.
+
+  ASan reports nothing.
+
+**Events inside the engine (`engine.c`):**
+- `engine_handle`, the dispatcher:
+  - `EV_CONNECT` → `handle_connect` marks the slot open, not logged in yet.
+  - `EV_DISCONNECT` → `handle_disconnect`.
+  - `EV_SUBSCRIBE` → Leonard's `handle_subscribe`.
+  - `EV_MESSAGE`: ignored if the connection is closing; an unknown type → REJECT `INVALID`; LOGIN / NEW_ORDER / CANCEL go to their handlers; anything else a bot shouldn't send (e.g. a FILL) → REJECT `INVALID`.
+- `handle_disconnect`, rule 5: cancels all that trader's orders and sends nothing to them, since
+  they're gone. Publishes one QUOTE per symbol that changed.
+
+**`tests/e2e.sh`**: the whole system with real processes. It starts the real exchange and real bots
+on random ports, then checks:
+- a trade line in `trades.csv`
+- FILLs on both sides
+- cancel-on-disconnect after `kill -9`
+- a duplicate login refused
+- an unknown symbol and the price band rejected
+- a clean Ctrl-C
+
+**Tests to show:** `test_queue` under **TSan** (`tools/check.sh tsan`), `e2e.sh`,
+`test_cancel_on_disconnect`, `test_bad_types`, and Ctrl-C on a running exchange printing "shutdown complete".
+
+**Likely questions:**
+- *Why `while` and not `if`?* Spurious wake-ups, and another thread may have taken the item first.
+- *Why `broadcast` in close?* `signal` wakes only one thread; all of them must see `closed`.
+- *Why don't client threads write to sockets?* Two threads writing to one fd is a data race,
+  and a FILL could overtake its ACK. One writer keeps the order.
+- *Why does the engine close the fd and not the client thread?* If the client thread closed it, the OS
+  could hand the same fd number to a new connection while the engine still writes to the old one.
+
+---
+
+## 5. Ram: money, symbols, login, risk, reports, strategy, build
+
+**`src/money.c`**
+- `parse_price("100.01") → 10001`: digit by digit, no floating point.
+  - At most two decimals; `"1.5"` means 1.50.
+  - Overflow is checked before each multiply. Rejects `""`, `".5"`, `"-1"` and trailing junk.
+- `format_money(-12345) → "-123.45"`: sign first, then the absolute value as **unsigned**, so `INT64_MIN` can't overflow.
+- `now_ms`: wall-clock milliseconds for `trades.csv`.
+
+**`src/exchange/symbols.c`** (S2): `--symbols FILE`.
+- Each line is `NAME [REFPRICE]`, and `#` starts a comment.
+- Names are 1–8 of A–Z, 0–9 and `.`. The reference price goes through `parse_price`.
+- `tests/symbols.txt` is our example file.
+
+**Login and accounts, in `engine.c`:**
+- `handle_login`, rule 1:
+  - REJECT and close the connection if: already logged in on this connection, bad name, name already connected, or too many accounts.
+  - Otherwise create or reuse the account (**position and cash survive reconnects**) and ACK.
+  - `valid_name`: 1–8 of A–Z, a–z, 0–9, `_`, `-`, `.` (no comma, since names go into CSV files).
+- `engine_init` sets up one book per symbol and writes the `trades.csv` header; `engine_destroy` frees the books and every account's `live` array.
+
+**`risk_check`, in `engine.c`** (S3):
+- `REJ_RISK_LIMIT` if qty > `--max-order-qty`, or if the order could pass `--max-pos`
+  **counting the trader's open orders on that side**:
+  - buy: `position + open_buy + qty > max_pos`
+  - sell: `-position + open_sell + qty > max_pos`
+- `REJ_PRICE_BAND` if `|price − ref| × 100 > ref × 10`.
+  - `ref` = the last trade, or the reference price before any trade.
+  - Integers only, no division, so exactly 10 % away is allowed.
+
+**Reports:**
+- `on_trade` appends one line per trade to `trades.csv` and `fflush`es it immediately (C5), so a
+  crash can't lose trades.
+- `engine_print_summary` (S4): volume, trades, last, high and low per symbol.
+- `engine_write_eod`: `trader,symbol,position,cash,mark,pnl`.
+  - `mark` = the last trade price, or the reference price if there was no trade.
+  - `pnl = cash + position × mark`.
+
+**Tests to show** (5 points for "your own tests"):
+- `test_symbols_money`
+- in `test_engine`: the login tests, `test_risk_limits`, `test_price_band`, `test_eod_handout_example`, `test_cash_64bit`
+- in `test_bot`: `test_mm_never_crosses`, `test_mm_waits_for_market`, `test_mm_requote_threshold`, `test_mm_respects_limit`
+- `tests/test.h` is the small `CHECK` / `RUN` test framework every test file uses.
+
+**`src/bot/strategies.c`**: strategies as tables of function pointers (`Strategy`).
+- **`mm`, the market maker we use in the tournament:**
+  - It doesn't quote until it has seen the market (a QUOTE or TRADE).
+  - `fair = mid − skew × position / qty`. When long, both prices go down, so we sell more easily and buy less.
+  - `bid = fair − spread`, `ask = fair + spread`.
+  - **Never crosses the book:** bid ≤ best ask − 1, ask ≥ best bid + 1. Crossing pays the spread.
+  - `within_limit`: never lets position + open orders on a side pass `--max-pos`.
+  - `keep_quote`: at most one order per side, and it **only cancels and replaces when the price
+    is off by at least `--requote` ticks** (default 2). That stays far below the 200 messages/second
+    limit, and avoids most "not found" rejects: cancels that arrive after the order already filled.
+- `random`, `buy`, `sell`: for local demos only. **`random` crosses the spread**, so never use it in the tournament.
+
+**Why this strategy:**
+- The house market makers quote ACME 6 cents wide (IBEX 4 cents).
+- `--spread 2` (4 cents wide, **inside** them) makes us the best price, so the noise traders hit
+  **us**. That's more fills, but more losses when the price trends.
+- `--spread 3` (6 cents, level with `mm_…1`) trades less, against less one-way flow.
+- Practice results: 19:30 session, `--spread 2`, few fills: +6.59. 20:00 session, `--spread 2 --qty 20`,
+  881 fills while ACME fell a dollar: −331. The 21:00 session tests `--spread 3 --skew 2 --qty 10 --requote 2`.
+- The professor's numbers from the demo run: resting earned about +1 cent per share, crossing lost about the same.
+
+**Build files:**
+- `CMakeLists.txt`: builds the library, the exchange and the bot, and registers every test with `ctest`.
+- `CMakePresets.json`: the `asan` and `tsan` presets.
+- `tools/check.sh`: builds and runs everything under ASan **and** TSan.
+- `tools/leaks.sh`: the macOS leak check (LeakSanitizer doesn't work on Apple Silicon).
+
+**Tournament check (graded):** after each practice session, download its `eod.csv` from the course
+website and compare our row's position and cash with what the bot printed. They must be equal.
+
+**Likely questions:**
+- *Why not `double` for money?* `0.1 + 0.2 != 0.3` in binary. Small errors per trade add up to real money.
+- *Why count open orders in the risk limit?* Otherwise ten orders of 100 shares, each under the
+  limit on its own, could all fill and pass it together.
+- *Why `fflush` after every trade?* The audit trail must survive a crash.
+- *How does the market maker get rid of inventory?* The skew moves both quotes against the position, so the side that reduces it gets hit more.
+- *Why does a market maker lose when the price trends?* Traders pushing the price keep buying from us
+  as it rises (or selling to us as it falls). We end up on the wrong side of the move.
+
+---
+
+## 6. Pablo: the trading bot (what the tournament grades)
+
+The strategy (`strategies.c`) is in Ram's section: the bot core calls it through the `Strategy`
+table of function pointers, and knows nothing about how it decides.
+
+**Design:** one thread with **`poll()`** on the TCP socket, the UDP socket and a timer.
+- There's nothing to lock.
+- On every wake-up it reads **everything** waiting (`drain_tcp`, `drain_udp`), so it never falls behind the feed.
+
+**`src/bot/main.c`**
+- `parse_options`: every parameter comes from the command line (S5), never from constants.
+- **Connect with retry:** between practice sessions the exchange refuses connections, so it retries every 3 s until the session opens.
+- `enable_keepalive`: **TCP keepalive**, so the operating system probes an idle connection
+  (10 s idle, 3 probes 5 s apart).
+  - Why: in a practice session the exchange shut down, but the "connection closed" signal never
+    reached us over a phone hotspot. The bot waited forever and never printed its summary.
+  - With keepalive, a dead exchange is noticed within about 25 s and the bot ends normally.
+- A **4 MB UDP receive buffer**: market data arrives in bursts, and a small buffer drops datagrams.
+- `do_login`: send LOGIN, wait for the ACK. A REJECT (name taken or invalid) exits.
+- **SUBSCRIBE:** at start, every 5 s until data arrives, then **every 30 s**.
+  - The professor asks for this.
+  - Also, over the internet a router forgets a silent UDP flow after ~30–60 s, and the market data would stop.
+- The main loop: `poll` until the next timer tick → strategy `on_timer` → drain both sockets.
+- **End:**
+  - If the exchange closes the connection (end of session), print the summary and exit.
+  - On Ctrl-C, `bot_cancel_all` and wait up to 3 s for the replies, so no FILL is lost, then print.
+
+**`src/bot/bot.c`**: the core. Accounting lives **here, never in a strategy**.
+- `place`: records the order **before** sending, so a fast reply always finds it.
+- `bot_on_message`:
+  - **FILL:** `position ± qty`, `cash ∓ qty × price` (cast to 64 bits first). This happens even
+    for an order being cancelled, and for every partial fill.
+    `qty2` = still open; at 0 the order is dropped.
+  - **CANCELLED** or **REJECT:** drop the order.
+  - A REJECT for a cancel (`NOT_FOUND`) just means the fill won the race. Position and cash don't change.
+- `bot_on_market_data`, gap detection:
+  - A sequence number bigger than last + 1 → count the missed ones.
+  - Smaller or equal → a duplicate or late datagram: ignore it.
+  - QUOTE updates best bid/ask; TRADE updates the last price.
+- `bot_report`: `position`, `cash` in dollars with two decimals (the same units as `eod.csv`),
+  `mark` (the last trade price), `pnl = cash + position × mark`.
+
+**Tournament command:**
+```bash
+./build/bot --host cp1-exchange-ie.polandcentral.cloudapp.azure.com --port 9000 --md-port 9001 \
+  --name DLMRP --symbol ACME --strategy mm --price 100.00 --spread 3 --skew 2 --qty 10 \
+  --max-pos 300 --requote 2 --interval-ms 200 | tee tournament.log
+```
+If 9000/9001 are blocked, use `--port 443 --md-port 443`. Start it a few minutes early; it waits
+for the session. **Never restart it mid-session**: the exchange keeps our position, but a new
+bot would count from zero and no longer match `eod.csv`.
+
+**Tests to show:** `test_bot`: partial fills, a fill after a cancel, gap detection, `test_bots_match_exchange_books`.
+
+**Likely questions:**
+- *Why `poll` and not two threads?* One thread means no locks and no races on the bot's state, and it's enough for two sockets.
+- *Why is accounting in the core?* It must be right whatever strategy runs. A strategy bug can't corrupt position or cash.
+- *What happens if a FILL arrives after we sent CANCEL?* It's applied like any other fill, and
+  the later NOT_FOUND changes nothing. That keeps us equal to `eod.csv`.
+
+---
+
+## 7. Honest limitations (say them before you're asked)
+
+- The headers are in `include/`, not the course's `include/exchange/`. The project was built from
+  the handout before the starter repository existed (see `ASSUMPTIONS.md`).
+- `book.c` is a sorted linked list: submit and cancel are O(n). A hash map for O(1) cancel (X2)
+  and price levels would be the next step.
+- Self-trade prevention (X6) is off unless the exchange runs with `--self-trade-prevention`.

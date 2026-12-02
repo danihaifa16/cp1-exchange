@@ -25,10 +25,10 @@ kinds of things are still guesses:
   - `types.h`: `Price`, `Qty` (u32), `OrderId` (u64 internal), `ClientOrderId` (u32),
     `Side` ('B'/'S'), `ORDER_IOC` (0x01), `Order`/`Trade` fields.
   - `protocol.h`: `Message` field names, `msg_encode`/`msg_decode` names.
-- [ ] **`RejectReason` numbers.** The handout gives names only. Ours:
-  INVALID=1, NOT_LOGGED_IN=2, DUPLICATE_ID=3, NOT_FOUND=4, UNKNOWN_SYMBOL=5,
-  RISK_LIMIT=6, PRICE_BAND=7. The official `types.h` decides; `tests/e2e.sh`
-  checks `reason=5` and `reason=7`.
+- [!] **`RejectReason` numbers.** Were guessed wrong; fixed on 2 Dec to the
+  official `include/exchange/protocol.h`: INVALID=1, NOT_LOGGED_IN=2,
+  UNKNOWN_SYMBOL=3, DUPLICATE_ID=4, NOT_FOUND=5, RISK_LIMIT=6, PRICE_BAND=7.
+  `tests/e2e.sh` now checks `reason=3` and `reason=7`.
 - [ ] Use the skeleton's `src/exchange/main.c` (its argument parsing, signals
   and shutdown order are given) and move our engine wiring into it, or keep
   ours if it is equivalent. Same for `src/bot/main.c` and its

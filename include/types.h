@@ -39,9 +39,11 @@ typedef enum {
     REJ_NONE = 0,
     REJ_INVALID = 1,        /* bad field, bad LOGIN, unknown message type */
     REJ_NOT_LOGGED_IN = 2,  /* order or cancel before LOGIN */
-    REJ_DUPLICATE_ID = 3,   /* client id already used by a live order of this trader */
-    REJ_NOT_FOUND = 4,      /* cancel for an order that is not live */
-    REJ_UNKNOWN_SYMBOL = 5, /* symbol not listed by the exchange */
+    /* Numbers as in the official include/exchange/protocol.h: the course
+     * exchange sends these values in REJECT's flags byte. */
+    REJ_UNKNOWN_SYMBOL = 3, /* symbol not listed by the exchange */
+    REJ_DUPLICATE_ID = 4,   /* client id already used by a live order of this trader */
+    REJ_NOT_FOUND = 5,      /* cancel for an order that is not live */
     REJ_RISK_LIMIT = 6,     /* order qty or position limit (S3) */
     REJ_PRICE_BAND = 7      /* price > 10 % from the reference (S3) */
 } RejectReason;
