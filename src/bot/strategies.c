@@ -105,6 +105,12 @@ static void keep_quote(Bot *b, Side side, Price want, int allowed) {
  * more easily, buy less. Short -> the opposite. bid = fair - spread,
  * ask = fair + spread. */
 static void mm_timer(Bot *b) {
+    /* Quote only once we can see the market: before the first QUOTE or
+     * TRADE we would be guessing the price from --price. */
+    const BotSymbol *m = &b->syms[0];
+    if (m->bid == 0 && m->ask == 0 && m->last == 0) {
+        return;
+    }
     Price mid = bot_mid(b, 0);
     if (mid == 0) {
         mid = b->p.price; /* empty market: start from the reference */
@@ -114,6 +120,13 @@ static void mm_timer(Bot *b) {
     int64_t fair = (int64_t)mid - shift;
     int64_t bid = fair - (int64_t)b->p.spread;
     int64_t ask = fair + (int64_t)b->p.spread;
+    /* Never cross the book. A bid at or above the best ask (or an ask at or
+     * below the best bid) trades at once at the other side's price: we pay
+     * the spread instead of earning it. Stay one tick inside instead, and
+     * wait in the book. A big skew can no longer turn us into a taker. */
+    const BotSymbol *s = &b->syms[0];
+    if (s->ask != 0 && bid >= (int64_t)s->ask) bid = (int64_t)s->ask - 1;
+    if (s->bid != 0 && ask <= (int64_t)s->bid) ask = (int64_t)s->bid + 1;
     if (bid < 1) bid = 1;
     if (ask <= bid) ask = bid + 1;
     keep_quote(b, SIDE_BUY, (Price)bid, within_limit(b, 0, SIDE_BUY, b->p.qty));

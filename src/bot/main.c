@@ -192,7 +192,15 @@ int main(int argc, char **argv) {
     sigaction(SIGTERM, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
 
+    /* Between sessions the course exchange refuses connections: retry every
+     * 3 s until it opens (announcement), so the bot can be started early.
+     * Ctrl-C while waiting just exits. */
     int fd = tcp_connect(o.host, o.port);
+    while (fd < 0 && !atomic_load(&g_stop)) {
+        fprintf(stderr, "cannot connect to %s:%u, retrying in 3 s\n", o.host, o.port);
+        sleep(3);
+        fd = tcp_connect(o.host, o.port);
+    }
     if (fd < 0) {
         return 1;
     }
@@ -221,11 +229,16 @@ int main(int argc, char **argv) {
         if (o.duration_s > 0 && now - start >= o.duration_s * 1000) {
             break;
         }
-        if (bot.md_msgs == 0 && now >= next_sub) { /* UDP can lose SUBSCRIBE too */
+        /* SUBSCRIBE at start, then about every 30 s for the whole session
+         * (course announcement). Over the internet, a home or campus router
+         * forgets a UDP "connection" that sends nothing for ~30-60 s, and the
+         * exchange's datagrams would stop reaching us. Until the first
+         * datagram arrives, retry every 5 s: the first SUBSCRIBE may be lost. */
+        if (now >= next_sub) {
             Message s = {0};
             s.type = MSG_SUBSCRIBE;
             (void)udp_send_msg(ufd, &md, &s);
-            next_sub = now + 1000;
+            next_sub = now + (bot.md_msgs == 0 ? 5000 : 30000);
         }
         if (now >= next_tick) {
             if (bot.strategy->on_timer != NULL) {
