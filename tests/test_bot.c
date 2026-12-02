@@ -198,12 +198,72 @@ static void test_mm_skews_with_inventory(void) {
     CHECK_EQ(s.m[1].price, 9995);           /* ask lower: sell sooner */
 }
 
+/* A big inventory skew must not make us cross the book and pay the spread:
+ * both quotes stay on their own side of the market. */
+static void test_mm_never_crosses(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.syms[0].bid = 9997;
+    b.syms[0].ask = 10003;
+    b.syms[0].position = 90;                /* shift 9*2 = 18: ask would be 9987 */
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 2);
+    CHECK_EQ(s.m[0].side, 'B'); CHECK_EQ(s.m[0].price, 9977);  /* 100.00 - 0.18 - 0.05 */
+    CHECK_EQ(s.m[1].side, 'S'); CHECK_EQ(s.m[1].price, 9998);  /* best bid + 1, not 99.87 */
+    s.n = 0;
+    Bot c;
+    bot_init(&c, "mm2", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    c.syms[0].bid = 9997;
+    c.syms[0].ask = 10003;
+    c.syms[0].position = -90;               /* short: bid would be 10013 */
+    c.strategy->on_timer(&c);
+    CHECK_EQ(s.n, 2);
+    CHECK_EQ(s.m[0].side, 'B'); CHECK_EQ(s.m[0].price, 10002); /* best ask - 1, not 100.13 */
+    CHECK_EQ(s.m[1].side, 'S'); CHECK_EQ(s.m[1].price, 10023); /* 100.00 + 0.18 + 0.05 */
+}
+
+/* A 1-tick move with --requote 2 leaves the quotes alone; a 2-tick move replaces them. */
+static void test_mm_requote_threshold(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    p.requote = 2;
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.syms[0].bid = 9990;
+    b.syms[0].ask = 10010;                  /* mid 100.00: quotes 99.95 / 100.05 */
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 2);
+    s.n = 0;
+    b.syms[0].bid = 9992;                   /* mid 100.01: off by 1 tick */
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 0);
+    b.syms[0].bid = 9994;                   /* mid 100.02: off by 2 ticks */
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 2);                       /* both cancelled */
+    CHECK_EQ(s.m[0].type, MSG_CANCEL);
+    CHECK_EQ(s.m[1].type, MSG_CANCEL);
+}
+
+/* Before any market data the market maker does not guess a price. */
+static void test_mm_waits_for_market(void) {
+    Sink s = {0};
+    Bot b;
+    BotParams p = params();
+    bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.strategy->on_timer(&b);
+    CHECK_EQ(s.n, 0);
+}
+
 /* At the position limit, the side that would add to it is not quoted. */
 static void test_mm_respects_limit(void) {
     Sink s = {0};
     Bot b;
     BotParams p = params();
     bot_init(&b, "mm", "ACME", &p, strategy_by_name("mm"), sink_send, &s);
+    b.syms[0].bid = 9990;                   /* the market is visible */
+    b.syms[0].ask = 10010;
     b.syms[0].position = 95;                /* +10 would be 105 > 100 */
     b.strategy->on_timer(&b);
     CHECK_EQ(s.n, 1);
@@ -321,6 +381,9 @@ int main(void) {
     RUN(test_order_lifecycle);
     RUN(test_gap_detection);
     RUN(test_mm_quotes_both_sides);
+    RUN(test_mm_never_crosses);
+    RUN(test_mm_waits_for_market);
+    RUN(test_mm_requote_threshold);
     RUN(test_mm_skews_with_inventory);
     RUN(test_mm_respects_limit);
     RUN(test_strategy_table);

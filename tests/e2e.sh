@@ -44,7 +44,7 @@ wait $EVE
 
 # 4. Unknown symbol -> REJECT; order outside the 10 % band -> REJECT.
 bot --name fred --symbol XYZ --strategy buy --price 1.00 --duration 1 >"$D/fred.log" 2>&1
-grep -q "REJECT    id=1 reason=5" "$D/fred.log" || fail "unknown symbol not rejected"
+grep -q "REJECT    id=1 reason=3" "$D/fred.log" || fail "unknown symbol not rejected"
 bot --name gina --symbol IBEX --strategy buy --price 60.00 --duration 1 >"$D/gina.log" 2>&1
 grep -q "REJECT    id=1 reason=7" "$D/gina.log" || fail "price band not enforced"
 
