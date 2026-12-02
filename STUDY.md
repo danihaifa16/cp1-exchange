@@ -1,22 +1,59 @@
 # Study guide: who explains what
 
-The presentation rule: **every member speaks, and anyone may be asked about any line**.
-The code is split into five parts below. Each person learns **their part deeply**
-(every line) and **section 1 well enough** to describe the whole system.
+**Every member speaks.** You answer for the lines `git blame` shows as yours (S18). The code is
+split into five parts below: learn **your part by priority** (section 0), and **sections 1 and 7**
+well enough to describe the whole system.
 
-Every file in the repository has exactly one owner. The split is balanced by **code
-lines** (headers included, tests and docs counted separately):
+## 0. What to study first: what he said he will ask
 
-| Person | Part | Code | Tests they own |
-|---|---|---|---|
-| **Daniel** | Order book, login, orders and fills | ~700 lines | `test_book.c`, part of `test_engine.c` |
-| **Leonard** | Wire protocol, sockets, market data | ~690 lines | `test_protocol.c`, `test_net.c`, part of `test_engine.c` |
-| **Manuel** | Threads, queue, events, shutdown | ~850 lines | `test_queue.c`, `e2e.sh`, part of `test_engine.c` |
-| **Ram** | Money, symbols, risk, reports, strategy, launcher (X3), build | ~850 lines + build files | `test_symbols_money.c`, `test.h`, the `test_mm_*` tests, part of `test_engine.c` |
-| **Pablo** | The bot: connection, accounting, ledger, market data | ~810 lines | `test_bot.c` (core tests) |
+**What the Q&A will test.** In session 27 he named three things:
+> "I'll be testing you on… mainly **multi-threading, inter-process communication**, so basically
+> **how you structure the message, framing**… I'll be testing you on **TCP**… how you manage
+> **concurrency**, how you manage the **communication**, the protocols… and the **TCP/UDP** part."
 
-Manuel's `main.c` and Pablo's `main.c` are long but mostly argument parsing and set-up; the
-hardest logic per line is Daniel's book and engine.
+**Whose lines you answer for.** In session 18 he said you answer for **your own lines**, as
+`git blame` shows them: "if that line was done by you, you're responsible". You're also expected to
+explain how the work was split. The README is stricter ("any member may be asked about any part"),
+so everyone also learns **section 1** (the whole system) and **section 7** (the model answers).
+
+**What he said is out of scope:** the trading strategy ("for explaining the strategy… it's out of
+the scope"), and P&L (not graded).
+
+So each section below starts with a priority box:
+- 🔴 **Likely asked**: threads, locks, processes and pipes, message framing, TCP/UDP. Know every line.
+- 🟡 **Possible**: design decisions, memory ownership, the rules the graded items depend on. Know what each part does and why.
+- ⚪ **Unlikely**: argument parsing, helpers, formatting, build files, **tests**. Know what they're for; for your tests, know which bug each one catches (that's the 5 points for "your own tests" and the bug story).
+
+### Lines per person (code and tests counted separately)
+
+Approximate, including comments. "Official" tests are the professor's: you explain what they check, not their lines.
+
+| Person | Code 🔴 likely | Code 🟡 possible | Code ⚪ unlikely | **Code total** | **Tests** |
+|---|---|---|---|---|---|
+| **Daniel** | ~140 | ~420 | ~140 | **~700** | ~490 (266 official `test_book.c` + 226 ours) |
+| **Leonard** | ~400 | ~155 | ~90 | **~645** | ~310 (263 official `test_protocol.c`, `test_net.c` + 46 ours) |
+| **Manuel** | ~415 | ~240 | ~180 | **~835** | ~310 (167 official `test_queue.c` + `e2e.sh` 106 + 35 ours) |
+| **Ram** | ~330 | ~250 | ~300 (+ ~240 build files) | **~880** | ~410 (all ours) |
+| **Pablo** | ~260 | ~330 | ~245 | **~835** | ~235 (all ours) |
+
+The 🔴 load is what matters for tomorrow: Leonard, Manuel and Ram (the launcher is
+"inter-process communication") carry most of it. Daniel's part is mostly 🟡 (the book is a design
+question, not one of the three topics), so **Daniel also learns the concurrency answers in
+section 7** (the engine is the single writer).
+
+### Tonight: one real commit each, from your own account
+
+`git blame` decides whose lines are whose, and the README says "a member with no meaningful commits
+can receive 0". Each of these is small, real, and in your own part. Branch, commit with the
+`AI-assisted:` trailer if AI helped, open a pull request, and run `tools/check.sh` first.
+
+| Person | Commit | Where |
+|---|---|---|
+| **Daniel** | A test for rule 2: once an order is filled or cancelled, its client id may be **reused**. Nothing tests that today. | `tests/test_engine.c` |
+| **Leonard** | A UDP test: `udp_send_msg` → `udp_recv_msg` round trip on 127.0.0.1, and a 33-byte datagram is ignored (returns 0). Our UDP helpers have no test today. | new `tests/test_udp.c`, add `udp` to `OUR_TESTS` in `CMakeLists.txt` |
+| **Manuel** | Check the return values of `pthread_mutex_init` and `pthread_cond_init` in the exchange's `main` (exit cleanly if they fail). Today they're unchecked, and "every return value checked" is graded. | `src/exchange/main.c`, around line 373 |
+| **Ram** | Test the launcher's `exec` failure path (S20: code after `exec` only runs if it failed): `launch --bot /nonexistent` must exit 1 and show `exit 127` for every child. | `tests/e2e.sh`, next to the launcher check |
+| **Pablo** | `tools/tournament.sh`: the exact tournament command (`yahubot`, host, ports, settings), output saved with `tee` to a timestamped log, and `--port 443` as an option. No typos tomorrow. | new `tools/tournament.sh` |
 
 ### Every file, and who owns it
 
@@ -113,6 +150,12 @@ How to study: open your files next to this guide, read your section, then run yo
 
 ## 2. Daniel: order book, login and order handling
 
+> **Study priority — code ~700 lines, tests ~490**
+> - 🔴 **Likely (~140):** `handle_new_order`: why the engine thread alone runs it (single writer, no locks in the book), and how `ack_pending`/`flush_ack` guarantee **ACK before FILL**. Also **section 7, concurrency**.
+> - 🟡 **Possible (~420):** `book.c` (sorted lists, the `**pp` trick, big-O, who frees each node), `handle_login`, `handle_cancel`, `settle`, `on_trade`, X6 `own_cross_price`, `live_add` (`realloc` doubling).
+> - ⚪ **Unlikely (~140):** `book.h`, `valid_name`, `live_find_*`, `live_remove`, `open_qty`, `to_trader`, `order_fields_valid`. Tests: `test_book.c` is official (know what it checks); for ours, which bug each catches.
+
+
 **`src/book.c`**: one symbol's book, behind the official `include/exchange/book.h`.
 - `struct OrderBook` is **opaque**: its fields are defined only in `book.c`. Other files hold an
   `OrderBook *` from `book_create()` and can only call the functions in `book.h`.
@@ -196,6 +239,15 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 
 ## 3. Leonard: wire protocol, sockets, market data
 
+> **Study priority — code ~645 lines, tests ~310**
+> - 🔴 **Likely (~400):** this whole part is one of the three topics.
+>   - `protocol.c`: big-endian with shifts, the 32-byte frame, why never send a struct.
+>   - `net.c`: `send_all`/`recv_all` (partial sends and receives, `EINTR`, 0 = closed), `tcp_listen` (`SO_REUSEADDR`), `tcp_connect` (`getaddrinfo`), `TCP_NODELAY`, `SIGPIPE`/`MSG_NOSIGNAL`, the UDP helpers (33-byte buffer).
+>   - In `engine.c`: `publish`, `publish_quote`, `handle_subscribe` (sequence numbers; snapshot to everyone).
+> - 🟡 **Possible (~155):** the headers `protocol.h` (the message layout, `RejectReason`), `net.h`, `udp.h`.
+> - ⚪ **Unlikely (~90):** `types.h`, `common.h`, `log.h`, `net_addr_equal`. Tests: `test_protocol.c` and `test_net.c` are official; ours is `test_market_data_sequence`.
+
+
 **`include/exchange/types.h`** (official), the shared vocabulary everyone uses:
 - `Price`, `Qty` and `OrderId` are `uint32_t` (prices in ticks). `OrderId` is the exchange's
   internal id. `Order` and `Trade` carry an `owner` (the trader's account index).
@@ -261,6 +313,14 @@ The alternative we rejected for time: a hash map id → node for O(1) cancel (st
 ---
 
 ## 4. Manuel: threads, queue, clean shutdown
+
+> **Study priority — code ~835 lines, tests ~310**
+> - 🔴 **Likely (~415):** this is the concurrency topic.
+>   - `queue.c`: mutex + two condition variables, `while` not `if`, `broadcast` on close.
+>   - In `exchange/main.c`: `client_thread`, `engine_thread`, `market_data_thread`, `add_client` (argument on the heap; lock held across `pthread_create`), `release_client` (join, then close), `io_send`/`io_close`, `on_signal` + the atomic `g_stop`, and the **shutdown order** in `main`.
+> - 🟡 **Possible (~240):** `engine.h` (`Event`, `EngineIO` function pointers, the structs), `engine_handle`, `handle_connect`, `handle_disconnect` (cancel-on-disconnect).
+> - ⚪ **Unlikely (~180):** `parse_options`, `usage`, `parse_num`, the start-up code in `main` (files, sockets), `queue.h`. Tests: `test_queue.c` is official, but worth showing under TSan; `e2e.sh` and `test_cancel_on_disconnect`, `test_bad_types` are ours.
+
 
 **`src/queue.c`**: bounded blocking FIFO, a ring buffer, behind the official `queue.h`.
 - `struct Queue` is **opaque**. `queue_create(capacity, item_size)` mallocs it and its storage,
@@ -341,6 +401,12 @@ on random ports, then checks:
 ---
 
 ## 5. Ram: money, symbols, risk, reports, strategy, launcher, build
+
+> **Study priority — code ~880 lines (+ ~240 build files), tests ~410**
+> - 🔴 **Likely (~330):** `src/launch/main.c`, which is **inter-process communication**, named in S27. Covers `fork`, `dup2`, `execv`, one pipe per child, closing the right ends, `poll` over all pipes, `waitpid` (no zombies), exit statuses, surviving Ctrl-C.
+> - 🟡 **Possible (~250):** `risk_check` (S27's status codes: risk limit, price band; no division), `mm_reject`/`may_trade` (adapting to unpublished limits), `money.c` (why never a `double`), `engine_write_eod`/`engine_print_summary` (the graded `eod.csv`), `engine_init`/`engine_destroy` (memory).
+> - ⚪ **Unlikely (~300 + build):** the rest of `strategies.c` (S27: the strategy is out of scope), `symbols.c`/`.h`, `CMakeLists.txt`, `CMakePresets.json`, `tools/`, `ci.yml`. Tests: all ours (`test_symbols_money.c`, the risk/eod tests in `test_engine.c`, the `test_mm_*` tests).
+
 
 **`src/money.c`**
 - `parse_price("100.01") → 10001`: digit by digit, no floating point.
@@ -446,6 +512,12 @@ website and compare our row's position and cash with what the bot printed. They 
 ---
 
 ## 6. Pablo: the trading bot (what the tournament grades)
+
+> **Study priority — code ~835 lines, tests ~235**
+> - 🔴 **Likely (~260):** in `bot/main.c`: **why one thread with `poll()`** (the concurrency choice), connecting with retry, `enable_keepalive`, `do_login`, `drain_tcp` (`recv_msg` = 32-byte framing), `drain_udp` + SUBSCRIBE every 30 s (UDP), the exit paths. Also `bot_on_market_data` (sequence gaps).
+> - 🟡 **Possible (~330):** `bot.c` accounting (64-bit cash; a FILL after a CANCEL; NOT_FOUND changes nothing), `place` (record before sending), `bot_cancel_all`, the ledger (S27), the `Bot` struct and the `Strategy` table in `bot.h`.
+> - ⚪ **Unlikely (~245):** `parse_options`, `usage`, `num`, `bot_report`/`bot_mid`/`bot_mark`/`bot_pnl` formatting. Tests: all ours (`test_accounting_from_fills`, `test_ledger`, `test_bots_match_exchange_books`): know which bug each catches.
+
 
 The strategy (`strategies.c`) is in Ram's section: the bot core calls it through the `Strategy`
 table of function pointers, and knows nothing about how it decides.
