@@ -463,7 +463,7 @@ table of function pointers, and knows nothing about how it decides.
 **Tournament command:**
 ```bash
 ./build/bot --host cp1-exchange-ie.polandcentral.cloudapp.azure.com --port 9000 --md-port 9001 \
-  --name DLMRP --symbol ACME --strategy mm --price 100.00 --spread 3 --skew 2 --qty 10 \
+  --name yahubot --symbol ACME --strategy mm --price 100.00 --spread 3 --skew 2 --qty 10 \
   --max-pos 300 --requote 2 --interval-ms 200 | tee tournament.log
 ```
 If 9000/9001 are blocked, use `--port 443 --md-port 443`. Start it a few minutes early; it waits
