@@ -4,7 +4,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include "money.h"
+#include "exchange/money.h"
 #include "symbols.h"
 #include "test.h"
 

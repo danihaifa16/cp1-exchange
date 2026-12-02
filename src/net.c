@@ -5,7 +5,8 @@
  * may arrive as recv() calls of 20 + 12 bytes. send_all/recv_all hide
  * that by looping until the whole message has gone through.
  */
-#include "net.h"
+#include "exchange/net.h"
+#include "exchange/udp.h"
 
 #include <errno.h>
 #include <netdb.h>
@@ -46,7 +47,7 @@ int send_all(int fd, const void *buf, size_t len) {
         }
         sent += (size_t)n; /* n may be less than asked: loop for the rest */
     }
-    return 1;
+    return 0; /* contract (net.h): 0 = everything sent */
 }
 
 /* Loop until all `len` bytes are read. */
@@ -73,7 +74,9 @@ int recv_all(int fd, void *buf, size_t len) {
 /* Message -> 32 bytes -> socket. */
 int send_msg(int fd, const Message *msg) {
     uint8_t wire[MSG_SIZE];
-    msg_encode(msg, wire);
+    if (msg_encode(msg, wire) != 0) {
+        return -1; /* never put a malformed message on the wire */
+    }
     return send_all(fd, wire, MSG_SIZE);
 }
 
@@ -84,12 +87,14 @@ int recv_msg(int fd, Message *msg) {
     if (r != 1) {
         return r;
     }
-    msg_decode(wire, msg); /* unknown types are left for the caller to judge */
+    if (msg_decode(wire, msg) != 0) {
+        return -1; /* contract (net.h): bytes that do not decode are an error */
+    }
     return 1;
 }
 
 /* socket() + SO_REUSEADDR + bind() + listen(). */
-int tcp_listen(uint16_t port) {
+int tcp_listen(uint16_t port, int backlog) {
     int fd = socket(AF_INET, SOCK_STREAM, 0); /* IPv4, TCP */
     if (fd < 0) {
         perror("socket");
@@ -110,7 +115,7 @@ int tcp_listen(uint16_t port) {
         close(fd);
         return -1;
     }
-    if (listen(fd, 16) < 0) { /* up to 16 connections waiting for accept() */
+    if (listen(fd, backlog) < 0) { /* up to `backlog` connections waiting for accept() */
         perror("listen");
         close(fd);
         return -1;
@@ -224,9 +229,11 @@ int udp_resolve(const char *host, uint16_t port, NetAddr *out) {
 /* One message = one datagram. */
 int udp_send_msg(int fd, const NetAddr *to, const Message *msg) {
     uint8_t wire[MSG_SIZE];
-    msg_encode(msg, wire);
+    if (msg_encode(msg, wire) != 0) {
+        return -1;
+    }
     ssize_t n = sendto(fd, wire, MSG_SIZE, 0, (const struct sockaddr *)&to->addr, to->len);
-    return n == MSG_SIZE ? 1 : -1;
+    return n == MSG_SIZE ? 0 : -1;
 }
 
 /* One datagram in. A buffer one byte larger than a message lets us tell
@@ -243,7 +250,9 @@ int udp_recv_msg(int fd, Message *msg, NetAddr *from, int flags) {
     if (n != MSG_SIZE) {
         return 0;
     }
-    msg_decode(buf, msg);
+    if (msg_decode(buf, msg) != 0) {
+        return 0; /* not one of our messages: ignored like a wrong size */
+    }
     return 1;
 }
 
