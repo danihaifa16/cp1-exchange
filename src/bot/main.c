@@ -9,7 +9,7 @@
  * Usage: ./bot --name NAME [--host localhost] [--port 9000] [--md-port 9001]
  *              [--symbol ACME] [--strategy random|mm|buy|sell]
  *              [--interval-ms 500] [--qty 10] [--max-pos 100] [--price 100.00]
- *              [--spread 5] [--skew 2] [--count 1] [--duration S] [--seed N] [--quiet]
+ *              [--spread 5] [--skew 2] [--requote 2] [--count 1] [--duration S] [--seed N] [--quiet]
  */
 #include <errno.h>
 #include <getopt.h>
@@ -93,7 +93,7 @@ static void usage(const char *prog) {
     fprintf(stderr,
             "usage: %s --name NAME [--host H] [--port N] [--md-port N] [--symbol S]\n"
             "          [--strategy mm|random|buy|sell] [--interval-ms N] [--qty N]\n"
-            "          [--max-pos N] [--price P] [--spread TICKS] [--skew TICKS]\n"
+            "          [--max-pos N] [--price P] [--spread TICKS] [--skew TICKS] [--requote TICKS]\n"
             "          [--count N] [--duration S] [--seed N] [--quiet]\n", prog);
 }
 
@@ -122,6 +122,7 @@ static int parse_options(int argc, char **argv, Options *o) {
     o->p.price = 10000;
     o->p.spread = 5;
     o->p.skew = 2;
+    o->p.requote = 2;
     o->p.count = 1;
     o->p.seed = (unsigned)time(NULL) ^ (unsigned)getpid();
     static const struct option longopts[] = {
@@ -131,6 +132,7 @@ static int parse_options(int argc, char **argv, Options *o) {
         {"interval-ms", required_argument, NULL, 'i'}, {"qty", required_argument, NULL, 'q'},
         {"max-pos", required_argument, NULL, 'M'},  {"price", required_argument, NULL, 'P'},
         {"spread", required_argument, NULL, 'w'},   {"skew", required_argument, NULL, 'k'},
+        {"requote", required_argument, NULL, 'R'},
         {"count", required_argument, NULL, 'c'},    {"duration", required_argument, NULL, 'd'},
         {"seed", required_argument, NULL, 'r'},     {"quiet", no_argument, NULL, 'Q'},
         {"help", no_argument, NULL, 'h'},           {NULL, 0, NULL, 0},
@@ -151,6 +153,7 @@ static int parse_options(int argc, char **argv, Options *o) {
         case 'P': if (parse_price(optarg, &o->p.price) != 0 || o->p.price == 0) return -1; break;
         case 'w': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.spread = (Price)v; break;
         case 'k': if (!num(optarg, 0, 1000000, &v)) return -1; o->p.skew = (Price)v; break;
+        case 'R': if (!num(optarg, 1, 1000000, &v)) return -1; o->p.requote = (Price)v; break;
         case 'c': if (!num(optarg, 1, 1000000, &v)) return -1; o->p.count = (long)v; break;
         case 'd': if (!num(optarg, 0, 86400, &v)) return -1; o->duration_s = (long)v; break;
         case 'r': if (!num(optarg, 0, UINT32_MAX, &v)) return -1; o->p.seed = (unsigned)v; break;

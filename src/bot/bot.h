@@ -46,6 +46,7 @@ typedef struct {
     int64_t max_pos;     /* never go beyond +/- this many shares */
     Price spread;        /* market maker: half-spread in ticks */
     Price skew;          /* market maker: ticks of price shift per `qty` shares held */
+    Price requote;       /* market maker: replace a quote only if its price is off by >= this */
     Price price;         /* starting/fallback price */
     long count;          /* buy/sell strategies: how many orders */
     unsigned seed;       /* random numbers */
