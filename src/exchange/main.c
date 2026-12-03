@@ -370,8 +370,29 @@ int main(int argc, char **argv) {
         fclose(trades);
         return 1;
     }
-    pthread_mutex_init(&srv.lock, NULL);
-    pthread_cond_init(&srv.all_gone, NULL);
+    /* pthread_*_init return 0 on success or an error number (they do not set
+     * errno). If either fails, undo everything set up so far and exit. */
+    int rc = pthread_mutex_init(&srv.lock, NULL);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_mutex_init: %s\n", strerror(rc));
+        engine_destroy(&srv.engine);
+        queue_destroy(srv.queue);
+        close(lfd);
+        close(srv.md_fd);
+        fclose(trades);
+        return 1;
+    }
+    rc = pthread_cond_init(&srv.all_gone, NULL);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_cond_init: %s\n", strerror(rc));
+        pthread_mutex_destroy(&srv.lock);
+        engine_destroy(&srv.engine);
+        queue_destroy(srv.queue);
+        close(lfd);
+        close(srv.md_fd);
+        fclose(trades);
+        return 1;
+    }
     for (int i = 0; i < MAX_CLIENTS; i++) {
         srv.clients[i].fd = -1;
     }
