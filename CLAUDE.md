@@ -59,12 +59,11 @@ CC=/usr/bin/clang cmake -S . -B build -G Ninja && cmake --build build   # handou
 ./build/bot --name ana --port 9000
 ./build/bot --name ben --port 9000      # trades appear in trades.csv
 ```
-Tournament (course exchange, see the 2 Dec announcement and STUDY.md section 6):
-bot name **yahubot** (settled 2 Dec; the old DLMRP name is only in commit ace1bcf).
-The one command to use is in STUDY.md, "Tournament command":
+Tournament (course exchange, see the 2 Dec announcement):
+bot name **yahubot** (settled 2 Dec; the old DLMRP name is only in commit b41be8f).
+The one command to use:
 ```bash
 ./build/bot --host cp1-exchange-ie.polandcentral.cloudapp.azure.com --port 9000 --md-port 9001 \
   --name yahubot --symbol ACME --strategy mm --price 100.00 --spread 3 --skew 2 --qty 10 \
   --max-pos 300 --requote 2 --interval-ms 200 | tee tournament.log
 ```
-Who explains what: STUDY.md.

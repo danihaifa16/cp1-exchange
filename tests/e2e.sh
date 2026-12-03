@@ -69,6 +69,17 @@ grep -q "market data [1-9]" "$D/rnd1.log" || fail "rnd1 got no market data"
 [ "$(grep -cE '^ln[1-4] .* exit 0 ' "$D/launch.log")" -eq 4 ] || fail "launch: not 4 clean exits: $(cat "$D/launch.log")"
 grep -q "^total " "$D/launch.log" || fail "launch: no total line"
 
+# 5c. The launcher pointed at a bot that does not exist must fail properly:
+#     each child's execv fails and it exits 127 (not 0), the error names the
+#     missing file, and the launcher itself exits 1 instead of reporting success.
+MISSING="$D/no-such-bot"
+"$LAUNCH" --bots 2 --port "$P" --md-port "$MD" --duration 1 --prefix nb --bot "$MISSING" >"$D/launch-missing.log" 2>&1
+st=$?
+[ $st -eq 1 ] || fail "launch with missing bot: exit status $st, expected 1: $(cat "$D/launch-missing.log")"
+grep -q "$MISSING: No such file or directory" "$D/launch-missing.log" || fail "launch with missing bot: no error naming the file"
+[ "$(grep -cE '^nb[1-2] .* exit 127 ' "$D/launch-missing.log")" -eq 2 ] || fail "launch with missing bot: not 2 children with exit 127: $(cat "$D/launch-missing.log")"
+if grep -qE '^nb[1-2] .* exit 0 ' "$D/launch-missing.log"; then fail "launch with missing bot: a child claims success"; fi
+
 # 6. Ctrl-C on the exchange: clean exit, end-of-day report.
 kill -INT $EXPID
 wait $EXPID; st=$?
