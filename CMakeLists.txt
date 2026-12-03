@@ -71,7 +71,7 @@ endforeach()
 
 # ---- Our own tests (README section 9: "your own tests") ----
 # They need the engine and the bot core as well as the library.
-set(OUR_TESTS engine bot symbols_money)
+set(OUR_TESTS engine bot symbols_money udp)
 foreach(t IN LISTS OUR_TESTS)
   add_executable(test_${t} tests/test_${t}.c)
   target_link_libraries(test_${t} PRIVATE exchange_engine bot_core)
