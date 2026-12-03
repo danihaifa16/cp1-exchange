@@ -398,14 +398,32 @@ int main(int argc, char **argv) {
     }
 
     pthread_t engine_th, md_th;
-    if (pthread_create(&engine_th, NULL, engine_thread, &srv) != 0) {
-        fprintf(stderr, "cannot start engine thread\n");
+    /* If a thread cannot start, free everything set up so far (same idea as
+     * above) instead of returning with the queue, engine and sockets open. */
+    rc = pthread_create(&engine_th, NULL, engine_thread, &srv);
+    if (rc != 0) {
+        fprintf(stderr, "cannot start engine thread: %s\n", strerror(rc));
+        pthread_cond_destroy(&srv.all_gone);
+        pthread_mutex_destroy(&srv.lock);
+        engine_destroy(&srv.engine);
+        queue_destroy(srv.queue);
+        close(lfd);
+        close(srv.md_fd);
+        fclose(trades);
         return 1;
     }
-    if (pthread_create(&md_th, NULL, market_data_thread, &srv) != 0) {
-        fprintf(stderr, "cannot start market-data thread\n");
-        queue_close(srv.queue);
+    rc = pthread_create(&md_th, NULL, market_data_thread, &srv);
+    if (rc != 0) {
+        fprintf(stderr, "cannot start market-data thread: %s\n", strerror(rc));
+        queue_close(srv.queue);         /* wakes the engine thread so it ends */
         pthread_join(engine_th, NULL);
+        pthread_cond_destroy(&srv.all_gone);
+        pthread_mutex_destroy(&srv.lock);
+        engine_destroy(&srv.engine);
+        queue_destroy(srv.queue);
+        close(lfd);
+        close(srv.md_fd);
+        fclose(trades);
         return 1;
     }
     printf("exchange: orders on TCP %u, market data on UDP %u, %d symbol(s), trades -> %s\n",
