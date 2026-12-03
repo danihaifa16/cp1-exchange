@@ -1,11 +1,11 @@
 # Project Report — Group yahubot
 
-**Members:** Daniel (danihaifa16) · Leonard (GitHub username) · Manuel (GitHub username) · Ram (GitHub username) · Pablo (PabloYacobi)
+**Members:** Daniel (danihaifa16) · Leonard (lmparejaieu2025-star) · Manuel (manuelseixasvale-eng) · Ram (RamSaranMonish) · Pablo (PabloYacobi)
 **Final tag:** `final` · **Stretch goals done:** X3, X6
 
 > **Draft.** Sections 1–4 describe the code as it is. Every member should
-> read and rewrite them in the group's own words. Sections 5 and 6 must be
-> written by the group. Fill in the GitHub usernames above.
+> read and rewrite them in the group's own words. Sections 5 and 6 are drafts:
+> every member checks and rewrites their own part.
 
 ## 1. Architecture
 
@@ -134,21 +134,87 @@ We also checked that the checks themselves work: a copy of the queue with one lo
 - A Linux-only build error (missing `#include <stdlib.h>`, hidden by macOS headers).
 - A race where a client disconnecting instantly could have its slot freed before its thread handle was recorded.
 
-## 5. Business memo — TO BE WRITTEN BY THE GROUP
+## 5. Business memo: what Knight Capital's 45 minutes teach about our system
 
-Pick one: Knight Capital (1 Aug 2012), maker-taker pricing, or the IEX speed bump.
-Every fact must be checked against a real source and cited (handout section 10).
-For Knight Capital, our system has several of the controls the memo asks
-about:
-- the per-order size limit and position limit (S3)
-- the 10 % price band (S3)
-- cancel-on-disconnect (C4)
-- tests and sanitizers
+**To:** a non-technical executive · **Topic:** Knight Capital, 1 August 2012
 
-It has no kill switch.
+**What happened.** On 1 August 2012 Knight Capital, then a router for about a
+tenth of all U.S. share trading, rolled out new software for a NYSE program. A
+technician copied the new code to only seven of its eight order-routing servers.
+On the eighth, a switch that the new code reused woke up "Power Peg", a feature
+retired in 2003 that had stayed on the server. It kept sending orders for 212
+customer orders that were already filled. In about 45 minutes Knight made
+4 million trades in 154 stocks, more than 397 million shares, and was left with
+about $3.5 billion of unwanted long positions and $3.15 billion of short ones
+[1, ¶1, ¶11–17]. Knight said the next day that closing them cost a pre-tax
+loss of about $440 million [2]; the SEC later put the loss at over $460 million
+and fined the firm $12 million [1, ¶1, ¶17, Sec. IV].
 
-## 6. Contributions — TO BE WRITTEN BY THE GROUP
-**Ram:** I wrote an end-to-end test in `tests/e2e.sh` (block 5c, branch
+**Why it was not stopped.** The SEC found no single bug but missing controls:
+- No second person checked the deployment, and there were no written rules
+  for deploying code [1, ¶15, ¶26].
+- 97 automatic e-mails flagged "Power Peg disabled" before the market opened,
+  but they were not designed as alerts and nobody read them [1, ¶19].
+- Position limits ignored orders still waiting in the market, and no firm-wide
+  money limit could block new orders automatically [1, ¶22–24].
+- There was no plan for an incident. Engineers debugged live; one fix (removing
+  the new code from the seven good servers) made it worse [1, ¶27].
+
+**What our exchange and bot would and would not have stopped.**
+
+| Control in our system | Would it have limited the damage? |
+|---|---|
+| **Position limit that counts resting orders** (exchange, S3) | **Yes, the most.** Each trader's position *plus its open orders* is capped per symbol, which is exactly the check Knight lacked [1, ¶22]. The runaway orders would have been rejected early. |
+| **Per-order size limit and 10 % price band** (S3) | **Partly.** Each order stays small and near the market, but many small orders still pass one by one. |
+| **Bot's own caps**: `--max-pos`, `--max-traded` (stops quoting after N shares), back-off after a limit reject | **Yes.** A bot that counts its own fills stops by itself, without waiting for a human to read an alert. |
+| **Own trade ledger** checked against the exchange's `trades.csv` | **After the fact.** It shows quickly that something is wrong, but does not stop it. |
+| **Cancel-on-disconnect** (C4) | **Partly.** Pulling the plug removes every resting order at once, a crude kill switch. Orders already filled stay filled. |
+| **Tests, sanitizers, CI on every pull request, reviewed pull requests** | **Partly.** They catch code bugs and give the "second pair of eyes" Knight's deployment lacked, but not a server running the wrong version. |
+| **Kill switch** | **We do not have one.** Ctrl-C stops the whole exchange; there is no button to stop one trader. |
+
+**Recommendation.** Keep the hard limits inside the matching engine, not in
+people's inboxes: they work in microseconds, when a human needs minutes. Add a
+per-trader kill switch, and make deployments repeatable (one tagged build, the
+same on every machine, checked by a second person). Knight's loss came from old
+code nobody removed and alerts nobody read, not from one wrong line.
+
+**Sources.**
+[1] U.S. Securities and Exchange Commission, *In the Matter of Knight Capital
+Americas LLC*, Release No. 34-70694, File No. 3-15570, 16 October 2013.
+https://www.sec.gov/litigation/admin/2013/34-70694.pdf
+[2] Knight Capital Group, "Knight Capital Group provides update regarding
+August 1st disruption to routing in NYSE-listed securities", press release,
+2 August 2012 (Form 8-K, Exhibit 99.1).
+https://www.sec.gov/Archives/edgar/data/0001060749/000119312512332176/d391111dex991.htm
+
+## 6. Contributions
+
+Each paragraph matches the member's commits in the Git history. Draft: each
+member checks and rewrites their own paragraph.
+
+**Daniel (danihaifa16):** I wrote the base of the project (18 commits): the CMake
+skeleton with ASan/TSan presets, the protocol module (32-byte big-endian
+encode/decode), the bounded blocking queue, the order book (price-time priority,
+partial fills, IOC, cancel), the net module, the exchange (engine thread, one
+reader thread per connection, clean shutdown, UDP market data, end-of-day file),
+the engine rules and risk checks, the bot (poll() loop, accounting from fills,
+gap detection, market maker) and the end-to-end test. In the Q&A I explain the
+book and the engine's order handling, and why the engine is the single writer.
+
+**Leonard (lmparejaieu2025-star):** I wrote `tests/test_udp.c` and registered it
+in `CMakeLists.txt`: a UDP round trip on 127.0.0.1 with `udp_send_msg` and
+`udp_recv_msg`, and a check that a datagram of the wrong size (33 bytes) is
+ignored. Before this our UDP helpers had no test. I explain the protocol
+(framing, byte order), the TCP helpers and the UDP market data.
+
+**Manuel (manuelseixasvale-eng):** I made the exchange's `main` check the return
+values of `pthread_mutex_init` and `pthread_cond_init`, and clean up properly
+(mutex, condition variable, engine, queue, sockets, trades file) if the engine
+or market-data thread cannot start. Before, these calls were unchecked and a
+failed thread start leaked everything. I explain the queue, the threads in
+`main` and the shutdown order.
+
+**Ram (RamSaranMonish):** I wrote an end-to-end test in `tests/e2e.sh` (block 5c, branch
 `ram/test-launcher-missing-bot`) for the launcher (`src/launch/main.c`). The test
 runs the launcher with `--bot` pointing at a file that does not exist and checks
 four things: the launcher exits with status 1, the error message names the missing
@@ -158,9 +224,17 @@ AI log row 26), checked that it passes under ASan and TSan, and checked that it
 fails when pointed at a real bot. I can explain why the children exit with 127
 and why the launcher exits with 1.
 
-Must agree with the Git history. Note: until now all commits were made by one
-member; the others should own and commit their parts (branches + reviewed
-pull requests, handout section 10). 
+**Pablo (PabloYacobi):** I prepared the code for the tournament on the course
+exchange: connection retry and re-subscribe, TCP keepalive to notice a vanished
+exchange, a bigger UDP receive buffer, and the `--requote` threshold that cut
+"not found" rejects. I moved the project onto the official template (official
+headers, tests, CMake and CI), added the bot's own trade ledger, the back-off
+after limit rejects and `--max-traded`, and the X3 launcher (fork/exec of N bots,
+P&L through pipes). I ran the bot in the practice sessions and checked its
+position, cash and trades against the exchange's `eod.csv` and `trades.csv`.
+I explain the bot: the poll() loop, accounting from fills and the ledger.
+
+Must agree with the Git history.
 
 ## 7. AI usage log
 
@@ -198,3 +272,4 @@ Rows below: who, tool, what was asked, what was kept, how it was checked.
 | 26 | 2026-12-02 | Ram | Claude (Sonnet 5.5) | Write a test in `tests/e2e.sh` that runs the launcher on a bot that doesn't exist and checks it fails properly | `tests/e2e.sh` block 5c: exit status 1, error names the missing file, both children `exit 127`, none `exit 0` | `ctest` under ASan and TSan (e2e passes); mutation run pointing the test at a real bot made it fail |
 | 27 | 2026-12-03 | Manuel | Claude (Opus 5.5) | Check the return values of `pthread_mutex_init` and `pthread_cond_init` in the exchange's `main` (my STUDY.md task) | `src/exchange/main.c`: both calls checked; on failure print the error with `strerror` and free the engine, queue, sockets and trades file before exiting 1 | `tools/check.sh`: all tests pass under ASan+UBSan and TSan, incl. e2e. The failure path itself cannot be triggered by a test (init only fails when the system runs out of resources), so it was checked by reading |
 | 28 | 2026-12-03 | Manuel | Claude (Opus 5.5) | If the engine or market-data thread cannot start, the exchange returned without freeing anything: clean up properly instead | `src/exchange/main.c`: both `pthread_create` failure paths now free the mutex, condition variable, engine, queue, sockets and trades file (the market-data one first closes the queue and joins the engine thread); error text from `strerror` | `tools/check.sh`: all tests pass under ASan+UBSan and TSan, incl. e2e. Failure paths checked by reading (a thread only fails to start when the system runs out of resources) |
+| 29 | 2026-12-03 | Pablo | Claude Code (Opus 5.5) | Draft section 5 (Knight Capital memo) and the section 6 contribution paragraphs from the agreed split and the Git history | Memo facts taken from the SEC order (Release 34-70694) and Knight's 2 Aug 2012 press release, each with a paragraph citation; one paragraph per member | Every number checked against the text of the two cited documents; paragraphs checked against `git log` per author; each member still rewrites their own |
