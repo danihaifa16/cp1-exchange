@@ -1,7 +1,6 @@
 /* test_udp.c — tests for UDP market-data send/receive.
+ * wrong-size (33-byte) 
  *
- * Sends a market-data message over UDP and checks it arrives intact.
- * Also checks that a wrong-size (33-byte) datagram is ignored.
  */
 #include "cp1_test.h"
 #include "exchange/udp.h"
