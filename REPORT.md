@@ -1,11 +1,11 @@
 # Project Report — Group yahubot
 
-**Members:** Daniel (danihaifa16) · Leonard (GitHub username) · Manuel (GitHub username) · Ram (GitHub username) · Pablo (PabloYacobi)
+**Members:** Daniel (danihaifa16) · Leonard (lmparejaieu2025-star) · Manuel (manuelseixasvale-eng) · Ram (RamSaranMonish) · Pablo (PabloYacobi)
 **Final tag:** `final` · **Stretch goals done:** X3, X6
 
 > **Draft.** Sections 1–4 describe the code as it is. Every member should
 > read and rewrite them in the group's own words. Sections 5 and 6 must be
-> written by the group. Fill in the GitHub usernames above.
+> written by the group.
 
 ## 1. Architecture
 
@@ -158,9 +158,7 @@ AI log row 26), checked that it passes under ASan and TSan, and checked that it
 fails when pointed at a real bot. I can explain why the children exit with 127
 and why the launcher exits with 1.
 
-Must agree with the Git history. Note: until now all commits were made by one
-member; the others should own and commit their parts (branches + reviewed
-pull requests, handout section 10). 
+Must agree with the Git history.
 
 ## 7. AI usage log
 
